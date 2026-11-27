@@ -27,6 +27,53 @@ export async function callClaude(action, payload = {}) {
   return data
 }
 
+// Ask Claude, receiving the answer as it's written. onEvent gets
+// { type: 'status', text } while it looks something up and
+// { type: 'text', delta } for each piece of the answer. Resolves with the
+// cost in Rand when the answer is complete.
+export async function askClaude(messages, onEvent) {
+  const { data: { session } } = await supabase.auth.getSession()
+  let res
+  try {
+    res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/cycle-claude`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session?.access_token}`,
+        apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify({ action: 'ask', messages, stream: true }),
+    })
+  } catch {
+    throw new Error('Claude could not be reached. Check your connection and try again.')
+  }
+  // Problems found before the answer starts (no key, limit reached) come as JSON
+  if (!res.ok || !(res.headers.get('content-type') || '').includes('text/event-stream')) {
+    let message = 'Claude could not be reached. Try again.'
+    try { message = (await res.json()).error || message } catch { /* not JSON */ }
+    throw new Error(message)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const events = buffer.split('\n\n')
+    buffer = events.pop()
+    for (const raw of events) {
+      if (!raw.startsWith('data: ')) continue
+      const event = JSON.parse(raw.slice(6))
+      if (event.type === 'done') return event.cost_zar
+      if (event.type === 'error') throw new Error(event.error)
+      onEvent(event)
+    }
+  }
+  throw new Error('The answer was cut off. Try again.')
+}
+
 // Tell every open screen that the key or settings changed
 export function claudeChanged() {
   window.dispatchEvent(new Event(CHANGED))

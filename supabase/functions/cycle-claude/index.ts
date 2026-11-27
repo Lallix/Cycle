@@ -9,7 +9,8 @@
 //   save_key   { key }                    check the key with Anthropic, then store it
 //   remove_key {}
 //   settings   { model?, monthly_limit_zar? }
-//   ask        { messages: [{ role, content }] }   chat about the budget (tools below)
+//   ask        { messages: [{ role, content }], stream? }   chat about the budget (tools below);
+//              with stream: true the answer arrives as it's written (server-sent events)
 //   statement  { text, file_name }        read any bank's statement text into lines
 
 import Anthropic from 'npm:@anthropic-ai/sdk@1.4.0'
@@ -56,23 +57,31 @@ Deno.serve(async (req) => {
       case 'save_key':   return json(await saveKey(admin, user.id, body.key))
       case 'remove_key': return json(await removeKey(admin, user.id))
       case 'settings':   return json(await saveSettings(admin, user.id, body))
-      case 'ask':        return json(await ask(admin, asUser, user.id, body.messages))
+      case 'ask':        return body.stream
+        ? await askStream(admin, asUser, user.id, body.messages)
+        : json(await collect(await askStream(admin, asUser, user.id, body.messages)))   // apps from before streaming
       case 'statement':  return json(await readStatement(admin, user.id, body.text, body.file_name))
       default:           throw new UserError('Unknown action')
     }
   } catch (e) {
-    if (e instanceof UserError) return json({ error: e.message }, e.status)
-    if (e instanceof Anthropic.AuthenticationError) return json({ error: 'Claude did not accept your API key. Check it in Settings.' }, 400)
-    if (e instanceof Anthropic.PermissionDeniedError) return json({ error: "Your Claude API key isn't allowed to use this model." }, 400)
-    if (e instanceof Anthropic.RateLimitError) return json({ error: 'Claude is busy or your account hit its rate limit. Try again in a minute.' }, 429)
-    if (e instanceof Anthropic.BadRequestError && /credit balance/i.test(e.message)) {
-      return json({ error: 'Your Claude account is out of credit. Top it up at console.anthropic.com.' }, 402)
-    }
-    if (e instanceof Anthropic.APIError) return json({ error: `Claude returned an error (${e.status}). Try again.` }, 502)
-    console.error(e)
-    return json({ error: 'Something went wrong. Try again.' }, 500)
+    const { message, status } = friendlyError(e)
+    return json({ error: message }, status)
   }
 })
+
+// Any failure as a message the person can act on
+function friendlyError(e: unknown): { message: string; status: number } {
+  if (e instanceof UserError) return { message: e.message, status: e.status }
+  if (e instanceof Anthropic.AuthenticationError) return { message: 'Claude did not accept your API key. Check it in Settings.', status: 400 }
+  if (e instanceof Anthropic.PermissionDeniedError) return { message: "Your Claude API key isn't allowed to use this model.", status: 400 }
+  if (e instanceof Anthropic.RateLimitError) return { message: 'Claude is busy or your account hit its rate limit. Try again in a minute.', status: 429 }
+  if (e instanceof Anthropic.BadRequestError && /credit balance/i.test(e.message)) {
+    return { message: 'Your Claude account is out of credit. Top it up at console.anthropic.com.', status: 402 }
+  }
+  if (e instanceof Anthropic.APIError) return { message: `Claude returned an error (${e.status}). Try again.`, status: 502 }
+  console.error(e)
+  return { message: 'Something went wrong. Try again.', status: 500 }
+}
 
 // ── Key and settings ───────────────────────────────────────────────────────
 async function saveKey(admin: SupabaseClient, userId: string, key: unknown) {
@@ -154,7 +163,7 @@ How Cycle works:
 - "Left this cycle" = income - spent - fixed bills still due - loan repayments.
 - Transactions mostly come from imported bank statements; "direction" is in or out and amounts are always positive.
 
-Use the tools to look at the person's real figures before answering questions about their money. Do the arithmetic carefully and show the key numbers. Keep answers short and practical, in plain language, using a small table when it helps. If something can't be answered from the data, say so. You can only read data; if the person wants a change (a budget amount, a category), tell them where to do it in Cycle: budgets on the Budget tab, categories of a transaction in Activity > Transactions, categories themselves in Settings.`
+Each question comes with a snapshot of today: the current cycle, the list of cycles, this cycle's budget sheet and the account balances. Answer from the snapshot when it's enough; use the tools only for other cycles, date ranges or individual transactions. Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so. You can only read data; if the person wants a change (a budget amount, a category), tell them where to do it in Cycle: budgets on the Budget tab, categories of a transaction in Activity > Transactions, categories themselves in Settings.`
 
 const TOOLS: Anthropic.Tool[] = [
   {
@@ -208,7 +217,36 @@ const TOOLS: Anthropic.Tool[] = [
   },
 ]
 
-async function ask(admin: SupabaseClient, db: SupabaseClient, userId: string, history: unknown) {
+// The whole streamed answer at once, for apps from before streaming
+async function collect(res: Response) {
+  const text = await res.text()
+  let answer = '', cost_zar = 0
+  for (const raw of text.split('\n\n')) {
+    if (!raw.startsWith('data: ')) continue
+    const event = JSON.parse(raw.slice(6))
+    if (event.type === 'text') answer += event.delta
+    if (event.type === 'done') cost_zar = event.cost_zar
+    if (event.type === 'error') throw new UserError(event.error, 502)
+  }
+  return { answer: answer.trim() || "Claude didn't give an answer. Try again.", cost_zar }
+}
+
+// What the app shows while a tool runs
+const TOOL_STATUS: Record<string, string> = {
+  get_cycles: 'Looking at your cycles…',
+  get_budget_sheet: 'Reading your budget…',
+  totals_by_category: 'Adding up your spending…',
+  search_transactions: 'Checking your transactions…',
+  get_accounts: 'Checking your balances…',
+}
+
+// The answer is sent as it's written, as server-sent events:
+//   {type:'status', text}  while a tool runs
+//   {type:'text', delta}   words of the answer
+//   {type:'done', cost_zar} | {type:'error', error}
+// Problems found before anything is sent (no key, limit reached) come back
+// as an ordinary JSON error instead.
+async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: string, history: unknown) {
   if (!Array.isArray(history) || history.length === 0) throw new UserError('Ask a question first')
   const messages: Anthropic.Beta.BetaMessageParam[] = history.slice(-20).map((m: { role: string; content: unknown }) => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
@@ -217,40 +255,65 @@ async function ask(admin: SupabaseClient, db: SupabaseClient, userId: string, hi
   if (messages[0].role !== 'user') messages.shift()
 
   const { client, model } = await prepare(admin, userId)
+  // Today's snapshot goes in with the question, so most answers need no tools
+  const cycles = await getCycles(db, userId)
+  const [sheet, accounts] = await Promise.all([
+    cycles.current_cycle_key ? getBudgetSheet(db, cycles.current_cycle_key) : null,
+    getAccounts(db),
+  ])
   const today = new Date().toISOString().slice(0, 10)
   const system = [
     { type: 'text' as const, text: ASK_SYSTEM, cache_control: { type: 'ephemeral' as const } },
-    { type: 'text' as const, text: `Today is ${today}.` },
+    { type: 'text' as const, text: `Today is ${today}.
+Snapshot:
+${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
   ]
 
-  let costUsd = 0
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const response = await client.beta.messages.create({
-      model, max_tokens: 16000, system, tools: TOOLS, messages,
-      ...fallbackParams(model),
-    } as Anthropic.Beta.MessageCreateParamsNonStreaming)
-    costUsd += await logUsage(admin, userId, 'ask', model, response.usage)
-
-    if (response.stop_reason === 'refusal') {
-      return { answer: "Claude couldn't help with that question. Try asking it differently.", cost_zar: costUsd * ZAR_PER_USD }
-    }
-    const toolUses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use')
-    if (response.stop_reason !== 'tool_use' || toolUses.length === 0) {
-      const answer = response.content.filter(b => b.type === 'text').map(b => (b as Anthropic.Beta.BetaTextBlock).text).join('\n').trim()
-      return { answer: answer || "Claude didn't give an answer. Try again.", cost_zar: costUsd * ZAR_PER_USD }
-    }
-
-    messages.push({ role: 'assistant', content: response.content })
-    const results = await Promise.all(toolUses.map(async (t) => {
+  const enc = new TextEncoder()
+  const body = new ReadableStream({
+    async start(ctl) {
+      const send = (event: unknown) => ctl.enqueue(enc.encode(`data: ${JSON.stringify(event)}\n\n`))
+      let costUsd = 0
       try {
-        return { type: 'tool_result' as const, tool_use_id: t.id, content: JSON.stringify(await runTool(db, userId, t.name, t.input as Record<string, unknown>)) }
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          if (round > 0) send({ type: 'text', delta: '\n\n' })
+          const stream = client.beta.messages.stream({
+            model, max_tokens: 16000, system, tools: TOOLS, messages,
+            output_config: { effort: 'low' },
+            ...fallbackParams(model),
+          } as unknown as Parameters<typeof client.beta.messages.stream>[0])
+          stream.on('text', (delta: string) => send({ type: 'text', delta }))
+          const response = await stream.finalMessage()
+          costUsd += await logUsage(admin, userId, 'ask', model, response.usage)
+
+          if (response.stop_reason === 'refusal') {
+            send({ type: 'text', delta: "Claude couldn't help with that question. Try asking it differently." })
+            break
+          }
+          const toolUses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use')
+          if (response.stop_reason !== 'tool_use' || toolUses.length === 0) break
+
+          send({ type: 'status', text: TOOL_STATUS[toolUses[0].name] ?? 'Looking that up…' })
+          messages.push({ role: 'assistant', content: response.content })
+          const results = await Promise.all(toolUses.map(async (t) => {
+            try {
+              return { type: 'tool_result' as const, tool_use_id: t.id, content: JSON.stringify(await runTool(db, userId, t.name, t.input as Record<string, unknown>)) }
+            } catch (e) {
+              return { type: 'tool_result' as const, tool_use_id: t.id, is_error: true, content: e instanceof Error ? e.message : String(e) }
+            }
+          }))
+          messages.push({ role: 'user', content: results })
+          if (round === MAX_TOOL_ROUNDS - 1) send({ type: 'text', delta: 'That took too many steps. Try a narrower question.' })
+        }
+        send({ type: 'done', cost_zar: costUsd * ZAR_PER_USD })
       } catch (e) {
-        return { type: 'tool_result' as const, tool_use_id: t.id, is_error: true, content: e instanceof Error ? e.message : String(e) }
+        send({ type: 'error', error: friendlyError(e).message, cost_zar: costUsd * ZAR_PER_USD })
+      } finally {
+        ctl.close()
       }
-    }))
-    messages.push({ role: 'user', content: results })
-  }
-  return { answer: 'That took too many steps. Try a narrower question.', cost_zar: costUsd * ZAR_PER_USD }
+    },
+  })
+  return new Response(body, { headers: { ...cors, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } })
 }
 
 // ── Tools: read the person's own data (RLS applies) ────────────────────────

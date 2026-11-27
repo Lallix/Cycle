@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import { Sparkles, Send, RotateCcw } from 'lucide-react'
 import BottomSheet from '../ui/BottomSheet'
 import { formatMoney } from '../../lib/format'
-import { callClaude, claudeChanged, useClaude } from '../../lib/claude'
+import { askClaude, claudeChanged, useClaude } from '../../lib/claude'
 
 // "Ask Claude": a chat about your own budget. Shown only once you've added
 // your Claude key in Settings. The conversation lasts until you start a new
@@ -24,9 +24,10 @@ export default function AskClaude() {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [status, setStatus] = useState('')        // what Claude is doing before words arrive
   const endRef = useRef(null)
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy, open])
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy, status, open])
 
   if (!claude.hasKey) return null
 
@@ -37,17 +38,31 @@ export default function AskClaude() {
     setMessages(next)
     setText('')
     setError('')
+    setStatus('Looking at your figures…')
     setBusy(true)
+    // The answer fills in as Claude writes it
+    let answer = ''
+    const show = cost => setMessages([...next, { role: 'assistant', content: answer, cost }])
     try {
-      const { answer, cost_zar } = await callClaude('ask', { messages: next.map(({ role, content }) => ({ role, content })) })
-      setMessages([...next, { role: 'assistant', content: answer, cost: cost_zar }])
+      const cost = await askClaude(next.map(({ role, content }) => ({ role, content })), event => {
+        if (event.type === 'status') setStatus(event.text)
+        if (event.type === 'text') { answer += event.delta; setStatus(''); show() }
+      })
+      if (!answer.trim()) answer = "Claude didn't give an answer. Try again."
+      show(cost)
       claudeChanged()   // refresh "used this month"
     } catch (err) {
-      setMessages(messages)   // let them try the same question again
-      setText(q)
-      setError(err.message)
+      if (answer.trim()) {
+        show()   // keep what arrived, and say it stopped
+        setError(`${err.message} The answer above may be incomplete.`)
+      } else {
+        setMessages(messages)   // let them try the same question again
+        setText(q)
+        setError(err.message)
+      }
     } finally {
       setBusy(false)
+      setStatus('')
     }
   }
 
@@ -104,10 +119,10 @@ export default function AskClaude() {
                   )}
                 </div>
               ))}
-              {busy && (
+              {busy && status && (
                 <div className="px-4 py-3 rounded-2xl text-sm inline-flex items-center gap-2"
                   style={{ ...font, background: 'rgb(var(--c-surface-2))', color: 'rgb(var(--c-text-3))' }}>
-                  <Sparkles size={14} style={{ animation: 'pulse 1.5s ease-in-out infinite' }} /> Looking at your figures…
+                  <Sparkles size={14} style={{ animation: 'pulse 1.5s ease-in-out infinite' }} /> {status}
                 </div>
               )}
               <div ref={endRef} />
