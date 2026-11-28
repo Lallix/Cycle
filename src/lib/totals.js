@@ -12,6 +12,8 @@
 // Transfers between your own accounts are ignored. Money coming back into a
 // spending category (a refund) reduces that category's spend.
 
+import { expandSplits } from './splits.js'
+
 export function normaliseType(type) {
   if (type === 'variable') return 'predicted'
   if (type === 'unbudgeted' || !type) return 'unplanned'
@@ -26,9 +28,10 @@ export const typeOf = (tx, catMap) =>
   normaliseType(catMap[tx.category_id]?.type ?? (tx.cycle_categories || tx.categories)?.type)
 
 // Net spend per category id (out − refunds in), for spending categories only.
+// Split lines count each part in its own category (lib/splits.js).
 export function spendByCategory(transactions, catMap) {
   const out = {}
-  transactions.forEach(t => {
+  expandSplits(transactions).forEach(t => {
     const type = typeOf(t, catMap)
     if (!['fixed', 'predicted', 'unplanned'].includes(type)) return
     const key = t.category_id || 'none'
@@ -41,7 +44,7 @@ export function computeCycleTotals({ transactions, categories, budgets = null, s
   const catMap = Object.fromEntries(categories.map(c => [c.id, c]))
   const t = { income: 0, fixed: 0, predicted: 0, unplanned: 0, onceOff: 0, debt: 0, debtRepaid: 0 }
 
-  transactions.forEach(tx => {
+  expandSplits(transactions).forEach(tx => {
     const type = typeOf(tx, catMap)
     const signed = tx.direction === 'in' ? num(tx.amount) : -num(tx.amount)
     if (type === 'transfer') return

@@ -388,6 +388,12 @@ export default function ImportPage() {
         inserted += part.length
       }
 
+      // Card purchases with cash drawn at the till: split the cash out of the
+      // purchase (into Cash withdrawals, listed under "Needs a look" so you
+      // can say what it was for). See supabase/cycle_v11_transaction_splits.sql
+      const { data: cashSplits, error: cbErr } = await supabase.rpc('cycle_split_cashback')
+      if (cbErr) toast(`Imported, but till cash was not split out: ${cbErr.message}`, 'warning', 5000)
+
       // The statement lines now stand in for the expenses added by hand
       const replacedIds = fresh.filter(r => r.replaces).map(r => r.replaces.id)
       for (const part of chunk(replacedIds, 200)) {
@@ -420,7 +426,7 @@ export default function ImportPage() {
       await supabase.from('cycle_import_batches')
         .update({ inserted_count: inserted }).eq('id', batch.id)
 
-      setResult({ inserted, duplicates: stats.duplicates, rules: newRules.length, pending: parsed.pending.length, replaced: replacedIds.length })
+      setResult({ inserted, duplicates: stats.duplicates, rules: newRules.length, pending: parsed.pending.length, replaced: replacedIds.length, cashSplits: cashSplits || 0 })
       setStep('done')
       refresh()
     } catch (err) {
@@ -623,6 +629,7 @@ export default function ImportPage() {
               {result.duplicates > 0 && `${result.duplicates} already in and skipped. `}
               {result.replaced > 0 && `${result.replaced} hand-added expense${result.replaced > 1 ? 's' : ''} replaced by the statement. `}
               {result.rules > 0 && `${result.rules} payee rule${result.rules > 1 ? 's' : ''} saved. `}
+              {result.cashSplits > 0 && `Cash drawn at the till on ${result.cashSplits} purchase${result.cashSplits > 1 ? 's' : ''} split out — see Needs a look on Home. `}
               {result.pending > 0 && `${result.pending} pending skipped.`}
             </p>
             <div className="flex gap-2 w-full pt-2">

@@ -1,3 +1,4 @@
+import { expandSplits } from './splits.js'
 // "Cover your accounts": what each bank still has to pay out this cycle
 // (debit orders, bills, subscriptions) against the money sitting in it.
 //
@@ -35,6 +36,8 @@ export function latestBalance(rows) {
  * Returns groups (one per bank), biggest top-up first.
  */
 export function coverByBank({ accounts, categories, recent, current, balances, paidTicks = new Set() }) {
+  // Split lines count each part in its own category
+  recent = recent.map(expandSplits); current = expandSplits(current)
   const accById = Object.fromEntries(accounts.map(a => [a.id, a]))
   const bankOf = id => accById[id]?.bank || accById[id]?.name || null
   const fallbackBank = (accounts.find(a => a.is_default) || accounts[0])?.bank || null

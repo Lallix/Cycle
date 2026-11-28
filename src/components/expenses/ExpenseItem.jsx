@@ -22,6 +22,7 @@ export default function ExpenseItem({ transaction, onDelete, onEdit }) {
   const catName = cat?.name   || (transaction.category_id ? 'Category' : 'Unbudgeted')
   const catIcon = cat?.icon   || '💳'
   const catColor = cat?.colour || '#888'
+  const parts   = transaction.cycle_transaction_splits || []   // split parts (lib/splits.js)
 
   function onTouchStart(e) {
     touchX.current  = e.touches[0].clientX
@@ -161,6 +162,14 @@ export default function ExpenseItem({ transaction, onDelete, onEdit }) {
             <span style={{ fontSize: 11, color: 'rgb(var(--c-text-3))', fontFamily: 'Inter, sans-serif' }}>
               {format(new Date(transaction.transaction_date), 'd MMM')}
             </span>
+            {parts.length > 0 && (
+              <span title={parts.map(p => `${p.cycle_categories?.name || 'No category'} ${formatMoney(p.amount)}`).join(', ')}
+                style={{ fontSize: 10, padding: '2px 6px', borderRadius: 5, fontWeight: 600, fontFamily: 'Inter, sans-serif',
+                  color: parts.some(p => p.needs_review) ? 'rgb(var(--c-warning))' : 'rgb(var(--c-text-2))',
+                  background: parts.some(p => p.needs_review) ? 'rgb(var(--c-warning) / 0.14)' : 'rgb(var(--c-text-3) / 0.14)' }}>
+                ✂ {parts.length + 1} parts{parts.some(p => p.needs_review) ? ' · check' : ''}
+              </span>
+            )}
             {(transaction.notes || transaction.description) && (
               <span style={{
                 fontSize: 11, color: 'rgb(var(--c-text-2))', fontFamily: 'Inter, sans-serif',

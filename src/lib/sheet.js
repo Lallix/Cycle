@@ -3,6 +3,7 @@
 // budget, what has actually happened this cycle and what is left.
 // Every screen that shows a plan or a "still due" figure reads from here.
 import { normaliseType, spendByCategory, typeOf } from './totals.js'
+import { expandSplits } from './splits.js'
 
 const num = v => parseFloat(v || 0)
 export const SHEET_SECTIONS = ['income', 'fixed', 'predicted', 'unplanned']
@@ -10,7 +11,7 @@ export const SHEET_SECTIONS = ['income', 'fixed', 'predicted', 'unplanned']
 // Money in per income category (net: refunds out of an income category reduce it)
 function incomeByCategory(transactions, catMap) {
   const out = {}
-  transactions.forEach(t => {
+  expandSplits(transactions).forEach(t => {
     if (typeOf(t, catMap) !== 'income') return
     out[t.category_id] = (out[t.category_id] || 0) + (t.direction === 'in' ? num(t.amount) : -num(t.amount))
   })

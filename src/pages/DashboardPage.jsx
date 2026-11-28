@@ -1,3 +1,4 @@
+import NeedsLook from '../components/dashboard/NeedsLook'
 import { useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useBudget } from '../context/BudgetContext'
@@ -39,6 +40,7 @@ export default function DashboardPage() {
       />
       <VibeHero />
       <div className="mt-4"><ReviewPrompt /></div>
+      <NeedsLook />
       <CoverAccounts />
       <VibeBlocks />
       <VibeTiles />

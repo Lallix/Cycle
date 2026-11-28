@@ -1,3 +1,4 @@
+import { expandSplits } from '../lib/splits'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { format, parseISO } from 'date-fns'
 import { ChevronLeft, ChevronRight, ChevronDown, Plus } from 'lucide-react'
@@ -78,7 +79,7 @@ export default function YearPage({ embedded = false }) {
       const [tx, snaps] = await Promise.all([
         fetchAll(() => supabase
           .from('cycle_transactions')
-          .select('id, transaction_date, amount, direction, balance, account_id, category_id, cycle_categories(id, name, type, icon)')
+          .select('id, transaction_date, amount, direction, balance, account_id, category_id, cycle_categories(id, name, type, icon), cycle_transaction_splits(id, category_id, amount, note, cycle_categories(id, name, type, icon))')
           .eq('user_id', user.id)
           .gte('transaction_date', `${year - 1}-12-01`)   // December's closing balances carry into January
           .lte('transaction_date', `${year}-12-31`)
@@ -96,7 +97,7 @@ export default function YearPage({ embedded = false }) {
   }
 
   const { summary, categories } = useMemo(
-    () => (rows ? summariseYear(rows, months) : { summary: {}, categories: [] }),
+    () => (rows ? summariseYear(expandSplits(rows), months) : { summary: {}, categories: [] }),
     [rows, months])
 
   const balanceMonths = useMemo(() => [`${year - 1}-12`, ...months], [year, months])

@@ -160,6 +160,7 @@ How Cycle works:
 - Money is tracked per pay cycle (payday to the day before the next payday), not per calendar month. A cycle is identified by its cycle_key, the date it starts.
 - Category types: income; fixed (regular bills); predicted (variable everyday spending such as groceries); unplanned (irregular spending); once_off (big one-time items, kept outside the monthly budget); debt (loans received and repaid); transfer (moving money between the person's own accounts - never count transfers as spending or income).
 - Spending is net of refunds: money back into a spending category reduces what was spent.
+- A bank line can be split across categories (e.g. a Pick n Pay slip that includes cash drawn at the till); the budget sheet and totals already count each part in its own category.
 - "Left this cycle" = income - spent - fixed bills still due - loan repayments.
 - Transactions mostly come from imported bank statements; "direction" is in or out and amounts are always positive.
 
@@ -320,6 +321,22 @@ ${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
 const isDate = (s: unknown) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
 const num = (v: unknown) => Number(v ?? 0)
 
+// Split lines (cycle_transaction_splits): each part counts in its own
+// category, and the line keeps what's left. E.g. a R1 000 supermarket slip
+// with R200 cash drawn at the till = R800 groceries + R200 cash.
+type Line = Record<string, unknown> & { cycle_transaction_splits?: { category_id: string | null; amount: unknown }[] }
+function expandSplits(lines: Line[]) {
+  const out: Record<string, unknown>[] = []
+  lines.forEach(t => {
+    const parts = t.cycle_transaction_splits ?? []
+    if (!parts.length) { out.push(t); return }
+    const rest = num(t.amount) - parts.reduce((s, p) => s + num(p.amount), 0)
+    if (rest > 0.005) out.push({ ...t, amount: rest })
+    parts.forEach(p => out.push({ ...t, category_id: p.category_id, amount: num(p.amount) }))
+  })
+  return out
+}
+
 async function runTool(db: SupabaseClient, userId: string, name: string, input: Record<string, unknown>) {
   switch (name) {
     case 'get_cycles':          return getCycles(db, userId)
@@ -364,7 +381,7 @@ async function getBudgetSheet(db: SupabaseClient, cycleKey: unknown) {
   const [cats, budgets, txs, ticks] = await Promise.all([
     allRows<Record<string, unknown>>((a, b) => db.from('cycle_categories').select('id, name, type, is_active, due_day, budget_amount, shortfall_mode').order('id').range(a, b)),
     allRows<Record<string, unknown>>((a, b) => db.from('cycle_category_budgets').select('category_id, effective_from, amount').lte('effective_from', cycleKey).order('id').range(a, b)),
-    allRows<Record<string, unknown>>((a, b) => db.from('cycle_transactions').select('category_id, direction, amount').eq('cycle_key', cycleKey).order('id').range(a, b)),
+    allRows<Line>((a, b) => db.from('cycle_transactions').select('category_id, direction, amount, cycle_transaction_splits(category_id, amount)').eq('cycle_key', cycleKey).order('id').range(a, b)).then(expandSplits),
     db.from('cycle_fixed_paid').select('category_id, amount').eq('cycle_key', cycleKey),
   ])
   // Budget in force: the latest change on or before this cycle
@@ -410,8 +427,8 @@ async function totalsByCategory(db: SupabaseClient, from: unknown, to: unknown) 
   if (!isDate(from) || !isDate(to)) throw new Error('Dates must be YYYY-MM-DD')
   const [cats, txs] = await Promise.all([
     allRows<Record<string, unknown>>((a, b) => db.from('cycle_categories').select('id, name, type').order('id').range(a, b)),
-    allRows<Record<string, unknown>>((a, b) => db.from('cycle_transactions').select('category_id, direction, amount')
-      .gte('transaction_date', from).lte('transaction_date', to).order('id').range(a, b)),
+    allRows<Line>((a, b) => db.from('cycle_transactions').select('category_id, direction, amount, cycle_transaction_splits(category_id, amount)')
+      .gte('transaction_date', from).lte('transaction_date', to).order('id').range(a, b)).then(expandSplits),
   ])
   const byId = new Map(cats.map(c => [c.id as string, c]))
   const totals = new Map<string, { category: string; type: string; money_out: number; money_in: number; count: number }>()

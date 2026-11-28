@@ -5,9 +5,14 @@ import { cyclesFromPaydays } from '../lib/cycle'
 import { computeCycleTotals, spendByCategory } from '../lib/totals'
 import { buildSheet } from '../lib/sheet'
 import { fixedBillTracking, statementCyclesFrom } from '../lib/fixedBills'
+import { expandSplits } from '../lib/splits'
 import { format } from 'date-fns'
 
 const BudgetContext = createContext(null)
+
+// A transaction with its category and its split parts (lib/splits.js)
+export const TX_SELECT = `*, cycle_categories(id, name, icon, colour, budget_amount, type),
+  cycle_transaction_splits(id, category_id, amount, note, source, needs_review, cycle_categories(id, name, icon, type))`
 
 export function BudgetProvider({ children }) {
   const { user, profile } = useAuth()
@@ -26,6 +31,7 @@ export function BudgetProvider({ children }) {
   const [plannedItems, setPlannedItems]       = useState([])
   const [donePlannedItems, setDonePlannedItems] = useState([])   // ticked off, newest first
   const [budgetHistory, setBudgetHistory]     = useState([])   // cycle_category_budgets
+  const [needsLook, setNeedsLook]             = useState({ splits: [], uncategorised: [] })   // "Needs a look" list
 
   const [cycles, setCycles] = useState([])     // newest first; cycles[0] is the current one
   const [cycle, setCycle]   = useState(null)
@@ -66,7 +72,7 @@ export function BudgetProvider({ children }) {
     const fixedIds = new Set(categories.filter(c => c.type === 'fixed').map(c => c.id))
     const tx = [
       ...fixedHistory.tx.filter(t => t.cycle_key !== cycle.key),
-      ...transactions.filter(t => fixedIds.has(t.category_id)).map(t => ({ ...t, cycle_key: cycle.key })),
+      ...expandSplits(transactions).filter(t => fixedIds.has(t.category_id)).map(t => ({ ...t, cycle_key: cycle.key })),
     ]
     const ticks = [
       ...fixedHistory.ticks.filter(t => t.cycle_key !== cycle.key),
@@ -90,7 +96,7 @@ export function BudgetProvider({ children }) {
     setLoading(true); setError(null)
     try {
       await Promise.all([
-        loadCategories(), loadTransactions(), loadFixedPaid(), loadRecent(), loadFixedHistory(),
+        loadCategories(), loadTransactions(), loadFixedPaid(), loadRecent(), loadFixedHistory(), loadNeedsLook(),
         loadSavingGoals(), loadAccounts(), loadPlannedItems(), loadBudgetHistory(),
       ])
     } catch (err) {
@@ -119,7 +125,7 @@ export function BudgetProvider({ children }) {
     if (!cycle) return
     const { data, error } = await supabase
       .from('cycle_transactions')
-      .select(`*, cycle_categories(id, name, icon, colour, budget_amount, type)`)
+      .select(TX_SELECT)
       .eq('user_id', user.id)
       .eq('cycle_key', cycle.key)
       .order('transaction_date', { ascending: false })
@@ -138,6 +144,59 @@ export function BudgetProvider({ children }) {
       .eq('cycle_key', cycle.key)
     if (error) throw error
     setFixedTicks(data || [])
+    return data
+  }
+
+  // "Needs a look": cash drawn at a till (or other split parts) you haven't
+  // said the purpose of yet, and lines with no category in this cycle and the
+  // one before. Newest first.
+  async function loadNeedsLook() {
+    const since = cycles.length ? cycles[Math.min(cycles.length - 1, 1)].key : null   // this cycle and the one before
+    const [splits, loose] = await Promise.all([
+      supabase.from('cycle_transaction_splits')
+        .select('id, amount, note, source, category_id, cycle_categories(id, name, icon, type), cycle_transactions!inner(id, transaction_date, description, amount, account, cycle_key)')
+        .eq('user_id', user.id).eq('needs_review', true).limit(100),
+      since
+        ? supabase.from('cycle_transactions').select(TX_SELECT)
+          .eq('user_id', user.id).is('category_id', null).gte('cycle_key', since)
+          .order('transaction_date', { ascending: false }).limit(100)
+        : Promise.resolve({ data: [] }),
+    ])
+    if (splits.error) throw splits.error
+    if (loose.error) throw loose.error
+    const byDate = (a, b) => String(b.cycle_transactions?.transaction_date).localeCompare(String(a.cycle_transactions?.transaction_date))
+    setNeedsLook({ splits: (splits.data || []).sort(byDate), uncategorised: loose.data || [] })
+  }
+
+  // Say where a split part went (e.g. the till cash was the garden service):
+  // its category, and it's no longer in "Needs a look"
+  async function resolveSplit(splitId, categoryId, note) {
+    const patch = { category_id: categoryId || null, needs_review: false, updated_at: new Date().toISOString() }
+    if (note !== undefined) patch.note = note || null
+    const { error } = await supabase.from('cycle_transaction_splits').update(patch).eq('id', splitId).eq('user_id', user.id)
+    if (error) throw error
+    await Promise.all([loadNeedsLook(), loadTransactions(), loadRecent()])
+  }
+
+  // Replace a line's split parts. parts: [{ category_id, amount, note }]
+  // (the parts moved out; what's left stays in the line's own category).
+  // Returns the line as reloaded, with its new parts.
+  async function saveSplits(tx, parts) {
+    const { error: dErr } = await supabase.from('cycle_transaction_splits')
+      .delete().eq('transaction_id', tx.id).eq('user_id', user.id)
+    if (dErr) throw dErr
+    if (parts.length) {
+      const { error } = await supabase.from('cycle_transaction_splits').insert(parts.map(p => ({
+        user_id: user.id, transaction_id: tx.id, category_id: p.category_id || null,
+        amount: Math.round(parseFloat(p.amount) * 100) / 100, note: p.note || null,
+        source: p.source === 'cashback' ? 'cashback' : 'manual', needs_review: false,
+      })))
+      if (error) throw error
+    }
+    const { data, error } = await supabase.from('cycle_transactions').select(TX_SELECT).eq('id', tx.id).single()
+    if (error) throw error
+    setTransactions(prev => prev.map(t => (t.id === tx.id ? data : t)))
+    loadNeedsLook().catch(() => {})
     return data
   }
 
@@ -278,7 +337,7 @@ export function BudgetProvider({ children }) {
   async function getTransactionsForCycle(cycleKey) {
     const { data, error } = await supabase
       .from('cycle_transactions')
-      .select(`*, cycle_categories(id, name, icon, colour, budget_amount, type)`)
+      .select(TX_SELECT)
       .eq('user_id', user.id)
       .eq('cycle_key', cycleKey)
       .order('transaction_date', { ascending: false })
@@ -313,7 +372,7 @@ export function BudgetProvider({ children }) {
         transaction_date: payload.date || new Date().toISOString().split('T')[0],
         cycle_key:        null,   // filled by the database from your paydays
       })
-      .select(`*, cycle_categories(id, name, icon, colour, budget_amount, type)`)
+      .select(TX_SELECT)
       .single()
     if (error) throw error
     if (data.cycle_key === cycle.key) setTransactions(prev => [data, ...prev])
@@ -333,7 +392,7 @@ export function BudgetProvider({ children }) {
       })
       .eq('id', id)
       .eq('user_id', user.id)
-      .select(`*, cycle_categories(id, name, icon, colour, budget_amount, type)`)
+      .select(TX_SELECT)
       .single()
     if (error) throw error
     setTransactions(prev => data.cycle_key === cycle.key
@@ -498,6 +557,7 @@ export function BudgetProvider({ children }) {
     getTransactionsForCycle,
     addTransaction, updateTransaction, deleteTransaction,
     toggleFixedPaid, setFixedPaidAmount,
+    needsLook, loadNeedsLook, resolveSplit, saveSplits,
     addCategory, updateCategory, deleteCategory, restoreCategory, archivedCategories,
     addSavingGoal, updateSavingGoal, contributeSavings,
     addAccount, updateAccount, deleteAccount,

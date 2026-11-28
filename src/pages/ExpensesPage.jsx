@@ -19,6 +19,8 @@ import { spendAmount } from '../lib/spend'
 import CategoryPicker, { categoryGroups } from '../components/ui/CategoryPicker'
 import { supabase } from '../lib/supabase'
 import { payeeKey, escapeRegex } from '../lib/import/categorise'
+import SplitEditor from '../components/expenses/SplitEditor'
+import { expandSplits, splitsOf } from '../lib/splits'
 
 export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, filter, onFilterChange }) {
   const { loading, transactions, categories, archivedCategories, cycles, deleteTransaction, updateTransaction, getTransactionsForCycle, addCategory, refresh } = useBudget()
@@ -74,7 +76,7 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
         (tx.account || '').toLowerCase().includes(search.toLowerCase())
       const matchFilter = !activeFilter ||
         (activeFilter.type === 'none' && !tx.category_id) ||
-        (activeFilter.type === 'category' && tx.category_id === activeFilter.id) ||
+        (activeFilter.type === 'category' && (tx.category_id === activeFilter.id || splitsOf(tx).some(p => p.category_id === activeFilter.id))) ||
         (activeFilter.type === 'account' && tx.account === activeFilter.value)
       return matchSearch && matchFilter
     })
@@ -90,7 +92,8 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
     return Object.entries(map).sort(([a], [b]) => b.localeCompare(a))
   }, [filtered])
 
-  const totalSpent = filtered.reduce((s, t) => s + spendAmount(t), 0)
+  // Split lines count each part in its own category (a cash part is not groceries)
+  const totalSpent = expandSplits(filtered).reduce((s, t) => s + spendAmount(t), 0)
 
   // After every hook: returning earlier breaks React when data reloads while open
   if (loading) return <LoadingScreen />
@@ -312,6 +315,14 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
           </div>
 
           </>)}
+
+          {editingTx && (
+            <SplitEditor tx={editingTx} mainCategoryId={editForm.category_id || editingTx.category_id}
+              onSaved={saved => {
+                setEditingTx(saved)
+                if (historyTx) setHistoryTx(prev => prev.map(t => (t.id === saved.id ? saved : t)))
+              }} />
+          )}
 
           <div>
             <label style={{ fontFamily: 'Inter, sans-serif', fontSize: 11, color: 'rgb(var(--c-text-3))', textTransform: 'uppercase', letterSpacing: '0.08em', display: 'block', marginBottom: 6 }}>Notes</label>
