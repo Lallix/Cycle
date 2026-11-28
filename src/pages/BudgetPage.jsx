@@ -7,6 +7,7 @@ import { useToast } from '../components/ui/Toast'
 import BottomSheet from '../components/ui/BottomSheet'
 import { accountStyle } from '../lib/format'
 import CategorySortToggle, { useCategorySort, sortCategories } from '../components/ui/CategorySort'
+import { noticeable } from '../lib/fixedBills'
 
 // The budget sheet: the plan for this cycle, laid out like the spreadsheet.
 // Money in, fixed, predicted and unplanned, each row with Budget (tap to
@@ -93,10 +94,12 @@ export default function BudgetPage() {
         </div>
       </div>
 
-      {SECTIONS.map(sec => (
-        <Section key={sec.key} sec={sec} data={sheet.sections[sec.key]} sort={sort}
-          onEdit={setEditing} onAdd={() => setAdding(sec.key)} />
-      ))}
+      {SECTIONS.map(sec => sec.key === 'fixed'
+        ? <FixedSection key={sec.key} sec={sec} data={sheet.sections.fixed} sort={sort}
+            onEdit={setEditing} onAdd={() => setAdding(sec.key)} />
+        : <Section key={sec.key} sec={sec} data={sheet.sections[sec.key]} sort={sort}
+            onEdit={setEditing} onAdd={() => setAdding(sec.key)} />)}
+      <FixedYear onEdit={id => setEditing(sheet.sections.fixed.rows.find(r => r.id === id) || null)} />
 
       <div className="px-4" style={{ marginTop: 20 }}>
         <button onClick={() => navigate('/review')} className="clay w-full flex items-center justify-between tappable"
@@ -157,6 +160,156 @@ function Section({ sec, data, sort, onEdit, onAdd }) {
           <span style={{ ...display, fontSize: 12, textAlign: 'right' }}>{R(sec.key === 'fixed' ? data.paidAmount : data.actual)}</span>
           <span style={{ ...display, fontSize: 12, textAlign: 'right', color: leftTotal < -0.5 ? 'rgb(var(--c-negative))' : 'inherit' }}>{R(leftTotal)}</span>
         </div>
+      </div>
+    </section>
+  )
+}
+
+// ── Fixed bills: Budgeted · Paid ─────────────────────────────
+// Two columns; what is still due sits in the heading. Under Paid, a short
+// payment shows "R800 short" (amber for a catch-up bill, grey for "just a
+// difference"); a catch-up bill that is behind or ahead gets a chip.
+const FCOLS = 'minmax(0, 1fr) 66px 66px'
+const shortDate = d => format(parseISO(d), 'd MMM')
+const tone = c => `rgb(var(--c-${c}))`
+
+function FixedSection({ sec, data, sort, onEdit, onAdd }) {
+  const { fixedTracking } = useBudget()
+  const track = Object.fromEntries(fixedTracking.map(t => [t.id, t]))
+  const paidCount = data.rows.filter(r => r.paid).length
+  return (
+    <section id="fixed" className="px-4" style={{ marginTop: 22, scrollMarginTop: 12 }}>
+      <div className="flex items-center justify-between" style={{ marginBottom: 8 }}>
+        <div>
+          <h2 className="flex items-center gap-2" style={{ ...display, fontSize: 17, fontWeight: 800 }}>
+            <span style={{ width: 10, height: 10, borderRadius: 5, background: tone(sec.tone) }} />{sec.title}
+          </h2>
+          <p style={small}>{data.rows.length
+            ? <>{paidCount} of {data.rows.length} paid{data.stillDue > 0.5 ? <> · <b style={{ color: 'rgb(var(--c-text))' }}>{R(data.stillDue)} still due</b></> : ' ✓'}</>
+            : sec.hint}</p>
+        </div>
+        <button onClick={onAdd} className="flex items-center gap-1 tappable"
+          style={{ fontSize: 12, fontWeight: 600, color: 'rgb(var(--c-accent))', background: 'none', border: 0 }}>
+          <Plus size={14} /> Add
+        </button>
+      </div>
+
+      <div className="clay" style={{ padding: 0, overflow: 'hidden' }}>
+        <div className="grid items-center" style={{ gridTemplateColumns: FCOLS, gap: 6, padding: '8px 12px', ...small, fontWeight: 600, borderBottom: '0.5px solid rgb(var(--c-border))' }}>
+          <span>Bill · tap ○ when paid</span><span style={{ textAlign: 'right' }}>Budgeted</span><span style={{ textAlign: 'right' }}>Paid</span>
+        </div>
+        {data.rows.length === 0 && <p style={{ ...small, padding: '14px 12px' }}>Nothing here yet — tap Add.</p>}
+        {sortCategories(data.rows, sort, r => r.budget).map(row => <FixedRow key={row.id} row={row} track={track[row.id]} onEdit={onEdit} />)}
+        <div className="grid items-center" style={{ gridTemplateColumns: FCOLS, gap: 6, padding: '10px 12px', background: `rgb(var(--c-${sec.tone}) / 0.1)`, fontWeight: 700 }}>
+          <span style={{ fontSize: 13 }}>Total</span>
+          <span style={{ ...display, fontSize: 12, textAlign: 'right' }}>{R(data.budget)}</span>
+          <span style={{ ...display, fontSize: 12, textAlign: 'right' }}>{R(data.paidAmount)}</span>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+function FixedRow({ row, track, onEdit }) {
+  const { accounts } = useBudget()
+  const payAcc = row.payAccountId && accounts.find(a => a.id === row.payAccountId)
+  const catchUp = track?.mode === 'catch_up'
+  const status = row.autoPaid ? 'on statement' : row.ticked ? (row.actual > 0.5 ? 'ticked · part on statement' : 'ticked') : null
+  const meta = [row.dueDay && `${row.dueDayGuessed ? '~' : ''}${row.dueDay}${suffix(row.dueDay)}`, payAcc && accountStyle(payAcc).label, status].filter(Boolean).join(' · ')
+  const short = row.diff < -0.5, over = row.diff > 0.5
+  const paidColour = short && catchUp ? tone('warning') : 'rgb(var(--c-text))'
+  return (
+    <div style={{ borderBottom: '0.5px solid rgb(var(--c-border))' }}>
+      <div className="grid items-center" style={{ gridTemplateColumns: FCOLS, gap: 6, padding: '9px 12px' }}>
+        <div className="flex items-center gap-2" style={{ minWidth: 0 }}>
+          <PaidTick row={row} />
+          <button onClick={() => onEdit(row)} className="tappable"
+            style={{ minWidth: 0, background: 'none', border: 0, padding: 0, textAlign: 'left', color: 'inherit', cursor: 'pointer' }}>
+            <span className="block" style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.25, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', overflowWrap: 'anywhere' }}>{row.name}</span>
+            {meta && <span className="block" style={{ ...small, fontSize: 10, lineHeight: 1.3, color: row.paid && !short ? tone('positive') : small.color }}>{meta}</span>}
+          </button>
+        </div>
+        <BudgetCell row={row} />
+        <span style={{ ...display, fontSize: 12, textAlign: 'right', fontWeight: 700, color: row.paidAmount > 0.5 ? paidColour : 'rgb(var(--c-text-4))' }}>
+          {row.paidAmount > 0.5 ? R(row.paidAmount) : '—'}
+          {(short || over) && (
+            <span style={{ display: 'block', fontFamily: 'inherit', fontSize: 10, fontWeight: 600, color: short && catchUp ? tone('warning') : 'rgb(var(--c-text-3))' }}>
+              {R(Math.abs(row.diff))} {catchUp ? (short ? 'short' : 'extra') : (short ? 'less' : 'more')}
+            </span>
+          )}
+        </span>
+      </div>
+      <TrackChip track={track} />
+      {row.suggest != null && <SuggestHint row={row} />}
+    </div>
+  )
+}
+
+// One line under a catch-up bill that is behind or ahead. "Just a difference"
+// bills get none: paying more or less is normal for them, not an error.
+function TrackChip({ track }) {
+  if (!track || track.mode !== 'catch_up') return null
+  const since = `since ${shortDate(track.trackFrom)}`
+  let text, c
+  if (track.behind > 0) { text = `${R(track.behind)} behind ${since} · catch up`; c = 'warning' }
+  else if (track.ahead > 0) { text = `${R(track.ahead)} ahead ${since}`; c = 'positive' }
+  else return null
+  return (
+    <span style={{ display: 'inline-block', fontSize: 10, fontWeight: 600, padding: '2px 8px', borderRadius: 999, margin: '0 12px 9px 44px',
+      background: `rgb(var(--c-${c}) / 0.14)`, color: c === 'text-3' ? 'rgb(var(--c-text-2))' : tone(c) }}>{text}</span>
+  )
+}
+
+// Below the Fixed section: planned vs paid so far this year, the bills that
+// are off first; the ones on track fold away.
+function FixedYear({ onEdit }) {
+  const { fixedTracking } = useBudget()
+  const [all, setAll] = useState(false)
+  const rows = fixedTracking.filter(t => t.ytd.planned > 0.5 || t.ytd.paid > 0.5 || t.behind > 0 || t.ahead > 0)
+  if (!rows.length) return null
+  const off = t => t.behind > 0 || t.ahead > 0 || (t.mode === 'variance' && noticeable(t.ytd.diff, t.ytd.planned))
+  const sorted = [...rows].sort((a, b) => (off(b) - off(a)) || (b.behind - a.behind) || (b.ytd.planned - a.ytd.planned))
+  const shown = all ? sorted : sorted.filter(off)
+  const hidden = sorted.length - shown.length
+  const year = fixedTracking[0]?.cycles.at(-1)?.key.slice(0, 4)
+  return (
+    <section className="px-4" style={{ marginTop: 18 }}>
+      <h2 className="flex items-center gap-2" style={{ ...display, fontSize: 15, fontWeight: 800 }}>
+        <span style={{ width: 10, height: 10, borderRadius: 5, background: tone('fixed') }} />Fixed · year so far
+      </h2>
+      <p style={{ ...small, marginBottom: 8 }}>Planned vs paid in {year}, cycles that are done · tap a bill for more</p>
+      <div className="clay" style={{ padding: 0, overflow: 'hidden' }}>
+        {shown.map(t => {
+          const [label, c] = t.behind > 0 ? [`${R(t.behind)} behind`, 'warning']
+            : t.ahead > 0 ? [`${R(t.ahead)} ahead`, 'positive']
+            : t.mode === 'variance' && noticeable(t.ytd.diff, t.ytd.planned) ? [`${R(Math.abs(t.ytd.diff))} ${t.ytd.diff > 0 ? 'more' : 'less'} than planned`, 'text-2']
+            : ['On track ✓', 'positive']
+          const pct = t.ytd.planned > 0 ? Math.min(100, (t.ytd.paid / t.ytd.planned) * 100) : 100
+          return (
+            <button key={t.id} onClick={() => onEdit(t.id)} className="tappable"
+              style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 8px', width: '100%', padding: '10px 12px', background: 'none', border: 0,
+                borderBottom: '0.5px solid rgb(var(--c-border))', textAlign: 'left', color: 'inherit', cursor: 'pointer' }}>
+              <span style={{ fontSize: 13, fontWeight: 500 }}>{t.icon} {t.name}</span>
+              <span style={{ ...display, fontSize: 12, fontWeight: 700, color: tone(c) }}>{label}</span>
+              <span style={{ ...small, gridColumn: '1 / -1' }}>
+                Paid {R(t.ytd.paid)} of {R(t.ytd.planned)}{t.opening > 0 ? ` · plus ${R(t.opening)} owed from before ${shortDate(t.trackFrom)}` : ''} · {t.mode === 'catch_up' ? 'catch up' : 'just a difference'}
+              </span>
+              <span style={{ gridColumn: '1 / -1', height: 6, borderRadius: 3, background: 'rgb(var(--c-surface-2))', overflow: 'hidden', marginTop: 4 }}>
+                <i style={{ display: 'block', height: '100%', width: `${pct}%`, borderRadius: 3, background: c === 'text-2' ? 'rgb(var(--c-text-3))' : tone(c) }} />
+              </span>
+            </button>
+          )
+        })}
+        {hidden > 0 && (
+          <button onClick={() => setAll(true)} className="tappable" style={{ ...small, display: 'block', width: '100%', padding: '10px 12px', background: 'none', border: 0, textAlign: 'left', cursor: 'pointer' }}>
+            {shown.length ? `+ ${hidden} more on track` : `All ${hidden} on track ✓`} · tap for all
+          </button>
+        )}
+        {all && hidden === 0 && sorted.some(t => !off(t)) && (
+          <button onClick={() => setAll(false)} className="tappable" style={{ ...small, display: 'block', width: '100%', padding: '10px 12px', background: 'none', border: 0, textAlign: 'left', cursor: 'pointer' }}>
+            Show only the ones that are off
+          </button>
+        )}
       </div>
     </section>
   )
@@ -234,13 +387,15 @@ function PaidTick({ row }) {
       toast(row.ticked ? `${row.name} marked as not paid` : `${row.name} paid ✓`, 'success')
     } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
   }
+  // Amber ✓: paid, but less than budgeted
+  const short = row.paid && row.diff < -0.5
   return (
     <button onClick={tap} disabled={busy} role="checkbox" aria-checked={row.paid}
-      aria-label={row.paid ? `${row.name} is paid` : `Mark ${row.name} as paid`} className="tappable"
+      aria-label={row.paid ? `${row.name} is paid${short ? ', less than budgeted' : ''}` : `Mark ${row.name} as paid`} className="tappable"
       style={{ width: 24, height: 24, flexShrink: 0, borderRadius: 12, cursor: 'pointer', display: 'grid', placeItems: 'center', padding: 0,
-        border: row.paid ? 0 : '1.5px solid rgb(var(--c-text-3))',
-        background: row.paid ? 'rgb(var(--c-positive))' : 'transparent', opacity: busy ? 0.5 : 1 }}>
-      {row.paid && <Check size={14} strokeWidth={3} color="rgb(var(--c-bg))" />}
+        border: short ? '1.5px solid rgb(var(--c-warning))' : row.paid ? 0 : '1.5px solid rgb(var(--c-text-3))',
+        background: row.paid && !short ? 'rgb(var(--c-positive))' : 'transparent', opacity: busy ? 0.5 : 1 }}>
+      {row.paid && <Check size={14} strokeWidth={3} color={short ? 'rgb(var(--c-warning))' : 'rgb(var(--c-bg))'} />}
     </button>
   )
 }
@@ -392,12 +547,15 @@ function RowSheet({ row, onClose }) {
           <button onClick={togglePaid} className="tappable flex items-center justify-center gap-2"
             style={{ width: '100%', padding: '12px 0', borderRadius: 14, fontSize: 14, cursor: 'pointer',
               border: '1px solid rgb(var(--c-positive) / 0.5)', background: row.ticked ? 'rgb(var(--c-positive) / 0.12)' : 'transparent', color: 'rgb(var(--c-positive))' }}>
-            <Check size={16} /> {row.ticked ? 'Paid this cycle — tap to undo' : 'Mark as paid this cycle'}
+            <Check size={16} /> {row.ticked ? `Paid ${R(row.paidAmount)} this cycle — tap to undo` : `Paid ${R(row.budget)} this cycle`}
           </button>
         )}
         {row.type === 'fixed' && row.autoPaid && (
-          <p style={{ ...small, color: 'rgb(var(--c-positive))' }}>Paid this cycle — it’s on your statement.</p>
+          <p style={{ ...small, color: 'rgb(var(--c-positive))' }}>Paid {R(row.actual)} this cycle — it’s on your statement.</p>
         )}
+        {row.type === 'fixed' && !row.autoPaid && <OtherAmount row={row} onDone={onClose} />}
+        {row.type === 'fixed' && <PayLessSetting row={row} />}
+        {row.type === 'fixed' && <BillYear id={row.id} />}
 
         <div>
           <label style={labelStyle}>This cycle</label>
@@ -415,6 +573,99 @@ function RowSheet({ row, onClose }) {
         </div>
       </div>
     </BottomSheet>
+  )
+}
+
+// Paid, but not the budgeted amount: counts until the statement shows the bill
+function OtherAmount({ row, onDone }) {
+  const { setFixedPaidAmount } = useBudget()
+  const toast = useToast()
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { setValue(row.tickAmount != null ? String(row.tickAmount) : '') }, [row.id, row.tickAmount])
+  async function save() {
+    const amount = parseFloat(value)
+    if (Number.isNaN(amount) || amount < 0) { toast('Enter the amount you paid', 'error'); return }
+    setBusy(true)
+    try {
+      await setFixedPaidAmount(row.id, amount)
+      const diff = amount - row.budget
+      toast(`${row.name}: paid ${R(amount)}${Math.abs(diff) > 0.5 ? ` (${R(Math.abs(diff))} ${diff < 0 ? 'short' : 'over'})` : ''} ✓`, 'success')
+      onDone()
+    } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
+  }
+  return (
+    <div>
+      <label style={labelStyle}>Or paid a different amount</label>
+      <div className="flex gap-2">
+        <input type="number" inputMode="decimal" value={value} placeholder={String(row.budget || 0)} aria-label={`Amount paid for ${row.name}`}
+          onChange={e => setValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') save() }} style={{ ...field, flex: 1 }} />
+        <button onClick={save} disabled={busy} className="tappable"
+          style={{ padding: '0 18px', borderRadius: 12, border: 0, fontWeight: 700, fontSize: 14, cursor: 'pointer',
+            background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-on-accent))', opacity: busy ? 0.6 : 1 }}>Save</button>
+      </div>
+      <p style={{ ...small, marginTop: 6 }}>Used until this cycle’s statement is imported. After that, the statement amount counts.</p>
+    </div>
+  )
+}
+
+// "If I pay less": catch up later (owed, adds up) or just a difference
+function PayLessSetting({ row }) {
+  const { updateCategory } = useBudget()
+  const toast = useToast()
+  const mode = row.category?.shortfall_mode === 'catch_up' ? 'catch_up' : 'variance'
+  async function pick(next) {
+    if (next === mode) return
+    try {
+      await updateCategory(row.id, { shortfall_mode: next })
+      toast(next === 'catch_up' ? `${row.name}: shortfalls are now owed` : `${row.name}: just a difference`, 'success')
+    } catch (e) { toast(e.message, 'error') }
+  }
+  return (
+    <div>
+      <label style={labelStyle}>If I pay less</label>
+      <div role="radiogroup" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, padding: 4, borderRadius: 12, background: 'rgb(var(--c-surface-2))' }}>
+        {[['catch_up', 'Catch up later'], ['variance', 'Just a difference']].map(([k, label]) => (
+          <button key={k} role="radio" aria-checked={mode === k} onClick={() => pick(k)} className="tappable"
+            style={{ padding: '8px 4px', borderRadius: 9, border: 0, fontSize: 12, cursor: 'pointer',
+              fontWeight: mode === k ? 700 : 500,
+              background: mode === k ? 'rgb(var(--c-accent))' : 'transparent',
+              color: mode === k ? 'rgb(var(--c-on-accent))' : 'rgb(var(--c-text-2))' }}>{label}</button>
+        ))}
+      </div>
+      <p style={{ ...small, marginTop: 6 }}>
+        {mode === 'catch_up'
+          ? 'What you don’t pay is owed and adds up until you catch up. Paying extra later clears it, then shows as “ahead”.'
+          : 'A different amount is just shown as a difference. Nothing carries over.'}
+      </p>
+    </div>
+  )
+}
+
+// This bill's year so far, and which cycles were short
+function BillYear({ id }) {
+  const { fixedTracking } = useBudget()
+  const t = fixedTracking.find(x => x.id === id)
+  if (!t || (t.ytd.planned < 0.5 && t.ytd.paid < 0.5 && !t.behind && !t.ahead)) return null
+  const [label, c, amt] = t.behind > 0 ? ['Behind', 'warning', t.behind]
+    : t.ahead > 0 ? ['Ahead', 'positive', t.ahead]
+    : Math.abs(t.ytd.diff) > 0.5 ? [t.ytd.diff > 0 ? 'More than planned' : 'Less than planned', 'text-2', Math.abs(t.ytd.diff)]
+    : ['On track ✓', 'positive', null]
+  const shorts = t.shortCycles.map(s => `${format(parseISO(s.key), 'MMM')} cycle (${R(s.short)})`)
+  return (
+    <div>
+      <label style={labelStyle}>This year so far</label>
+      <div className="clay" style={{ padding: '10px 12px', borderRadius: 14, display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 8px' }}>
+        <span style={small}>Planned</span><span style={{ ...display, fontSize: 12, textAlign: 'right', color: 'rgb(var(--c-text-2))' }}>{R(t.ytd.planned)}</span>
+        <span style={small}>Paid</span><span style={{ ...display, fontSize: 12, fontWeight: 700, textAlign: 'right' }}>{R(t.ytd.paid)}</span>
+        {t.opening > 0 && <><span style={small}>Owed from before {shortDate(t.trackFrom)}</span><span style={{ ...display, fontSize: 12, textAlign: 'right' }}>{R(t.opening)}</span></>}
+        <span style={{ fontSize: 12, fontWeight: 700, color: tone(c) }}>{label}</span>
+        <span style={{ ...display, fontSize: 12, fontWeight: 700, textAlign: 'right', color: tone(c) }}>{amt != null ? R(amt) : ''}</span>
+      </div>
+      <p style={{ ...small, marginTop: 6 }}>
+        Counting from {shortDate(t.trackFrom)}, cycles that are done.{shorts.length ? ` Short in the ${shorts.join(', ')}.` : ''}
+      </p>
+    </div>
   )
 }
 

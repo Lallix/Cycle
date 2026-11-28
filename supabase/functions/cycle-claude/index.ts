@@ -173,7 +173,7 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: 'get_budget_sheet',
-    description: "The budget sheet for one pay cycle: every category with its type, budget in force for that cycle, and actual amount (spent, or received for income). Fixed bills also show due day and whether they're marked paid.",
+    description: "The budget sheet for one pay cycle: every category with its type, budget in force for that cycle, and actual amount (spent, or received for income). Fixed bills also show due day, whether they're marked paid, the amount paid (statement wins over a tick) and the 'If I pay less' setting.",
     input_schema: {
       type: 'object',
       properties: { cycle_key: { type: 'string', description: 'Cycle start date YYYY-MM-DD, from get_cycles' } },
@@ -362,10 +362,10 @@ const dayBefore = (d: string) => { const t = new Date(d + 'T00:00:00Z'); t.setUT
 async function getBudgetSheet(db: SupabaseClient, cycleKey: unknown) {
   if (!isDate(cycleKey)) throw new Error('cycle_key must be YYYY-MM-DD')
   const [cats, budgets, txs, ticks] = await Promise.all([
-    allRows<Record<string, unknown>>((a, b) => db.from('cycle_categories').select('id, name, type, is_active, due_day, budget_amount').order('id').range(a, b)),
+    allRows<Record<string, unknown>>((a, b) => db.from('cycle_categories').select('id, name, type, is_active, due_day, budget_amount, shortfall_mode').order('id').range(a, b)),
     allRows<Record<string, unknown>>((a, b) => db.from('cycle_category_budgets').select('category_id, effective_from, amount').lte('effective_from', cycleKey).order('id').range(a, b)),
     allRows<Record<string, unknown>>((a, b) => db.from('cycle_transactions').select('category_id, direction, amount').eq('cycle_key', cycleKey).order('id').range(a, b)),
-    db.from('cycle_fixed_paid').select('category_id').eq('cycle_key', cycleKey),
+    db.from('cycle_fixed_paid').select('category_id, amount').eq('cycle_key', cycleKey),
   ])
   // Budget in force: the latest change on or before this cycle
   const budgetOf = new Map<string, { from: string; amount: number }>()
@@ -381,17 +381,29 @@ async function getBudgetSheet(db: SupabaseClient, cycleKey: unknown) {
     const signed = (t.direction === 'in') === isIncome ? num(t.amount) : -num(t.amount)
     actual.set(id, (actual.get(id) ?? 0) + signed)
   })
-  const paid = new Set((ticks.data ?? []).map(t => t.category_id))
+  // Ticked fixed bills: amount typed in, or null = paid at the budget
+  const ticked = new Map((ticks.data ?? []).map(t => [t.category_id as string, t.amount == null ? null : num(t.amount)]))
+  // Paid for a fixed bill: the statement wins; until it shows the bill, a tick counts as its amount or the budget
+  const paidOf = (id: string, budget: number | null) => {
+    const onStatement = actual.get(id) ?? 0
+    if (onStatement > 0.5) return Math.round(onStatement * 100) / 100
+    if (!ticked.has(id)) return 0
+    return ticked.get(id) ?? budget ?? 0
+  }
   const rows = cats
     .filter(c => c.is_active || actual.has(c.id as string))
     .map(c => ({
       category: c.name, type: c.type,
       budget: budgetOf.get(c.id as string)?.amount ?? null,
       actual: Math.round((actual.get(c.id as string) ?? 0) * 100) / 100,
-      ...(c.type === 'fixed' ? { due_day: c.due_day, marked_paid: paid.has(c.id) } : {}),
+      ...(c.type === 'fixed' ? {
+        due_day: c.due_day, marked_paid: ticked.has(c.id as string),
+        paid: paidOf(c.id as string, budgetOf.get(c.id as string)?.amount ?? null),
+        if_i_pay_less: c.shortfall_mode === 'catch_up' ? 'catch_up' : 'just_a_difference',
+      } : {}),
     }))
   if (actual.has('none')) rows.push({ category: 'Uncategorised', type: 'unplanned', budget: null, actual: Math.round(actual.get('none')! * 100) / 100 })
-  return { cycle_key: cycleKey, note: 'actual = spent (net of refunds); for income = received. budget null = no budget set for that cycle.', rows }
+  return { cycle_key: cycleKey, note: 'actual = spent (net of refunds); for income = received. budget null = no budget set for that cycle. Fixed bills: paid = statement amount when on the statement, else the ticked amount (or the budget when ticked without one); if_i_pay_less catch_up = a shortfall is owed and adds up, just_a_difference = no carry-over.', rows }
 }
 
 async function totalsByCategory(db: SupabaseClient, from: unknown, to: unknown) {

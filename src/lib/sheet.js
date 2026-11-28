@@ -31,10 +31,12 @@ export function lastPaidDays(recent = []) {
  * categories:  active cycle_categories rows
  * transactions: this cycle's transactions
  * budgets:     optional { categoryId: amount } in force (defaults to budget_amount)
- * paidTicks:   Set of fixed category ids ticked as paid this cycle
+ * paidTicks:   fixed category ids ticked as paid this cycle: a Set, or a Map
+ *              of id → amount paid (null = paid at the budget)
  * recent:      arrays of earlier cycles' transactions (to guess due days)
  */
 export function buildSheet({ categories, transactions, budgets = null, paidTicks = new Set(), recent = [] }) {
+  const tickAmount = id => (paidTicks instanceof Map && paidTicks.get(id) != null ? num(paidTicks.get(id)) : null)
   const catMap = Object.fromEntries(categories.map(c => [c.id, c]))
   const spent = spendByCategory(transactions, catMap)
   const received = incomeByCategory(transactions, catMap)
@@ -62,8 +64,12 @@ export function buildSheet({ categories, transactions, budgets = null, paidTicks
       row.ticked = paidTicks.has(c.id)
       row.paid = row.autoPaid || row.ticked
       row.stillDue = row.paid ? 0 : Math.max(0, budget - actual)
-      // What counts as paid: a ticked bill not yet on a statement counts in full
-      row.paidAmount = row.ticked && !row.autoPaid ? Math.max(actual, budget) : actual
+      // What counts as paid: the statement always wins; until it shows the
+      // bill, a tick counts as the amount typed in, or as the budget
+      row.tickAmount = row.ticked ? tickAmount(c.id) : null
+      row.paidAmount = actual > 0.5 ? actual : row.ticked ? (row.tickAmount ?? budget) : actual
+      // Paid but not the budgeted amount: + over, − short (done bills only)
+      row.diff = row.paid ? Math.round((row.paidAmount - budget) * 100) / 100 : 0
       // The bill went off at a different amount than budgeted: higher, or lower
       // and the same as last cycle (so not just the first of two halves)
       const differs = actual > 0.5 && Math.abs(actual - budget) > 1

@@ -117,8 +117,12 @@ const BLOCKS = [
 ]
 
 export function VibeBlocks() {
-  const { totals } = useBudget()
+  const { totals, fixedTracking = [] } = useBudget()
   const navigate = useNavigate()
+  // Fixed bills that are behind (catch-up only): one line on the fixed block
+  const behind = fixedTracking.filter(t => t.behind > 0)
+  const behindTotal = behind.reduce((s, t) => s + t.behind, 0)
+  const behindText = behind.length === 1 ? `${Rk(behindTotal)} behind on ${behind[0].name.toLowerCase()}` : `${Rk(behindTotal)} behind on ${behind.length} bills`
   return (
     <div className="grid grid-cols-3 gap-2.5 px-4 mt-3.5">
       {BLOCKS.map(b => {
@@ -129,6 +133,11 @@ export function VibeBlocks() {
             <span style={{ ...display, display: 'block', fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em', marginTop: 4 }}>{Rk(s)}</span>
             <span style={{ display: 'block', fontSize: 11, fontWeight: 600, opacity: 0.75, marginTop: 2 }}>of {Rk(p)} · {b.note(s, p)}</span>
             <span className="vibe-meter"><i style={{ width: `${p > 0 ? Math.min(100, (s / p) * 100) : 0}%` }} /></span>
+            {b.key === 'fixed' && behindTotal > 0.5 && (
+              <span style={{ display: 'inline-block', marginTop: 6, fontSize: 10, fontWeight: 700, lineHeight: 1.3, background: '#160F33', color: '#FFB36B', borderRadius: 999, padding: '2px 8px' }}>
+                {behindText}
+              </span>
+            )}
           </button>
         )
       })}

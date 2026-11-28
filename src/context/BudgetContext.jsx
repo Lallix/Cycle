@@ -4,6 +4,8 @@ import { useAuth } from './AuthContext'
 import { cyclesFromPaydays } from '../lib/cycle'
 import { computeCycleTotals, spendByCategory } from '../lib/totals'
 import { buildSheet } from '../lib/sheet'
+import { fixedBillTracking, statementCyclesFrom } from '../lib/fixedBills'
+import { format } from 'date-fns'
 
 const BudgetContext = createContext(null)
 
@@ -15,7 +17,8 @@ export function BudgetProvider({ children }) {
   const [categories, setCategories]           = useState([])
   const [archivedCategories, setArchivedCategories] = useState([])   // removed, can be restored
   const [transactions, setTransactions]       = useState([])
-  const [fixedPaid, setFixedPaid]             = useState([])   // cycle_fixed_paid: category ids ticked this cycle
+  const [fixedTicks, setFixedTicks]           = useState([])   // cycle_fixed_paid this cycle: { category_id, amount }
+  const [fixedHistory, setFixedHistory]       = useState({ tx: [], ticks: [], batches: [] })   // every cycle, for Fixed bills tracking
   const [recentTx, setRecentTx]               = useState([])   // the three cycles before this one
   const [savingGoals, setSavingGoals]         = useState([])
   const [accounts, setAccounts]               = useState([])
@@ -50,13 +53,35 @@ export function BudgetProvider({ children }) {
   }, [transactions, categories, savingGoals, cycle])
 
   // The plan for this cycle, laid out like the spreadsheet (lib/sheet.js)
+  const fixedPaid = useMemo(() => fixedTicks.map(t => t.category_id), [fixedTicks])   // ids ticked this cycle
   const sheet = useMemo(() => buildSheet({
-    categories, transactions, paidTicks: new Set(fixedPaid), recent: recentTx,
-  }), [categories, transactions, fixedPaid, recentTx])
+    categories, transactions, recent: recentTx,
+    paidTicks: new Map(fixedTicks.map(t => [t.category_id, t.amount])),
+  }), [categories, transactions, fixedTicks, recentTx])
+
+  // Fixed bills across cycles: Budgeted vs Paid, behind/ahead, year so far
+  // (lib/fixedBills.js). The cycle on screen uses its live lines and ticks.
+  const fixedTracking = useMemo(() => {
+    if (!cycle || !cycles.length) return []
+    const fixedIds = new Set(categories.filter(c => c.type === 'fixed').map(c => c.id))
+    const tx = [
+      ...fixedHistory.tx.filter(t => t.cycle_key !== cycle.key),
+      ...transactions.filter(t => fixedIds.has(t.category_id)).map(t => ({ ...t, cycle_key: cycle.key })),
+    ]
+    const ticks = [
+      ...fixedHistory.ticks.filter(t => t.cycle_key !== cycle.key),
+      ...fixedTicks.map(t => ({ ...t, cycle_key: cycle.key })),
+    ]
+    const withEnds = cycles.map(c => ({ key: c.key, endKey: format(c.end, 'yyyy-MM-dd') }))
+    return fixedBillTracking({
+      categories, history: budgetHistory, cycleKeys: cycles.map(c => c.key), currentKey: cycles[0].key,
+      transactions: tx, ticks, statementCycles: statementCyclesFrom(fixedHistory.batches, withEnds),
+    })
+  }, [categories, budgetHistory, cycles, cycle, transactions, fixedTicks, fixedHistory])
 
   function resetData() {
     setCategories([]); setTransactions([])
-    setFixedPaid([]); setRecentTx([]); setSavingGoals([]); setAccounts([])
+    setFixedTicks([]); setFixedHistory({ tx: [], ticks: [], batches: [] }); setRecentTx([]); setSavingGoals([]); setAccounts([])
     setPaydays(null); setPlannedItems([]); setDonePlannedItems([]); setBudgetHistory([]); setCycles([]); setCycle(null)
     setTotals(computeCycleTotals({ transactions: [], categories: [] }))
   }
@@ -65,7 +90,7 @@ export function BudgetProvider({ children }) {
     setLoading(true); setError(null)
     try {
       await Promise.all([
-        loadCategories(), loadTransactions(), loadFixedPaid(), loadRecent(),
+        loadCategories(), loadTransactions(), loadFixedPaid(), loadRecent(), loadFixedHistory(),
         loadSavingGoals(), loadAccounts(), loadPlannedItems(), loadBudgetHistory(),
       ])
     } catch (err) {
@@ -108,12 +133,33 @@ export function BudgetProvider({ children }) {
     if (!cycle) return
     const { data, error } = await supabase
       .from('cycle_fixed_paid')
-      .select('category_id')
+      .select('category_id, amount')
       .eq('user_id', user.id)
       .eq('cycle_key', cycle.key)
     if (error) throw error
-    setFixedPaid((data || []).map(d => d.category_id))
+    setFixedTicks(data || [])
     return data
+  }
+
+  // Every cycle's fixed-bill lines and ticks, and how far statements reach
+  async function loadFixedHistory() {
+    const pages = async build => {
+      const out = []
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await build().range(from, from + 999)
+        if (error) throw error
+        out.push(...(data || []))
+        if (!data || data.length < 1000) return out
+      }
+    }
+    const [tx, ticks, batches] = await Promise.all([
+      pages(() => supabase.from('cycle_transactions')
+        .select('id, category_id, cycle_key, amount, direction, cycle_categories!inner(type)')
+        .eq('user_id', user.id).eq('cycle_categories.type', 'fixed').order('id')),
+      pages(() => supabase.from('cycle_fixed_paid').select('category_id, cycle_key, amount').eq('user_id', user.id).order('id')),
+      pages(() => supabase.from('cycle_import_batches').select('statement_to').eq('user_id', user.id).order('id')),
+    ])
+    setFixedHistory({ tx, ticks, batches })
   }
 
   // Earlier cycles' lines: when each bill usually goes off, and from where
@@ -315,14 +361,25 @@ export function BudgetProvider({ children }) {
         .delete()
         .eq('user_id', user.id).eq('category_id', categoryId).eq('cycle_key', cycle.key)
       if (error) throw error
-      setFixedPaid(prev => prev.filter(id => id !== categoryId))
+      setFixedTicks(prev => prev.filter(t => t.category_id !== categoryId))
     } else {
       const { error } = await supabase
         .from('cycle_fixed_paid')
         .insert({ user_id: user.id, category_id: categoryId, cycle_key: cycle.key })
       if (error) throw error
-      setFixedPaid(prev => [...prev, categoryId])
+      setFixedTicks(prev => [...prev, { category_id: categoryId, amount: null }])
     }
+  }
+
+  // Tick a fixed bill as paid at a different amount (null = at the budget).
+  // Counts until this cycle's statement shows the bill; then the statement wins.
+  async function setFixedPaidAmount(categoryId, amount) {
+    const { error } = await supabase
+      .from('cycle_fixed_paid')
+      .upsert({ user_id: user.id, category_id: categoryId, cycle_key: cycle.key, amount },
+        { onConflict: 'category_id,cycle_key' })
+    if (error) throw error
+    setFixedTicks(prev => [...prev.filter(t => t.category_id !== categoryId), { category_id: categoryId, amount }])
   }
 
   // Net spend in a category this cycle (refunds reduce it)
@@ -432,7 +489,7 @@ export function BudgetProvider({ children }) {
 
   const value = {
     loading, error,
-    categories, transactions, sheet, recentTx, fixedPaid,
+    categories, transactions, sheet, recentTx, fixedPaid, fixedTracking,
     savingGoals, accounts, cycle, cycles, paydays, plannedItems, donePlannedItems, budgetHistory, totals,
     // helpers
     getCategorySpent,
@@ -440,7 +497,7 @@ export function BudgetProvider({ children }) {
     refresh: loadAll,
     getTransactionsForCycle,
     addTransaction, updateTransaction, deleteTransaction,
-    toggleFixedPaid,
+    toggleFixedPaid, setFixedPaidAmount,
     addCategory, updateCategory, deleteCategory, restoreCategory, archivedCategories,
     addSavingGoal, updateSavingGoal, contributeSavings,
     addAccount, updateAccount, deleteAccount,
