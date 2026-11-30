@@ -13,6 +13,7 @@
 //              with stream: true the answer arrives as it's written (server-sent events);
 //              deep: true = think harder (planning questions get that automatically)
 //   statement  { text, file_name }        read any bank's statement text into lines
+//   receipt    { image, media_type, hint? }  read a till slip photo and suggest categories
 
 import Anthropic from 'npm:@anthropic-ai/sdk@1.4.0'
 import { createClient, SupabaseClient } from 'npm:@supabase/supabase-js@2.45.4'
@@ -62,6 +63,7 @@ Deno.serve(async (req) => {
         ? await askStream(admin, asUser, user.id, body.messages, body.deep === true)
         : json(await collect(await askStream(admin, asUser, user.id, body.messages)))   // apps from before streaming
       case 'statement':  return json(await readStatement(admin, user.id, body.text, body.file_name))
+      case 'receipt':    return json(await readReceipt(admin, asUser, user.id, body.image, body.media_type, body.hint))
       default:           throw new UserError('Unknown action')
     }
   } catch (e) {
@@ -807,4 +809,94 @@ async function readStatement(admin: SupabaseClient, userId: string, text: unknow
   } catch {
     throw new UserError("Claude's reading of this statement was incomplete. Try again.")
   }
+}
+
+// ── Receipt: a photo of a till slip ────────────────────────────────────────
+const RECEIPT_SYSTEM = `You read photos of South African till slips and receipts for a personal budget app.
+Read the slip, then share its total across the person's budget categories.
+Rules:
+- total is what was paid in Rand, including any cash drawn at the till (cashback), so it matches what left the bank account. 0 if you can't read a total.
+- cashback is the cash drawn at the till (0 if none). It is not part of what was bought.
+- items: every line with a price, names cleaned up to plain words (Title Case, no codes), amounts after any discount on the slip. Skip subtotals, VAT, tender, change and loyalty lines.
+- parts: the total split across categories, using only the category names given. Use as few parts as make sense: one part for the whole slip unless some lines clearly belong elsewhere (for example toiletries or cleaning items on a grocery slip, airtime, alcohol, sweets that come out of pocket money). Put any cashback in its own part (the category for cash, if there is one) with is_cashback true. The parts must add up exactly to total. Give each part a few words saying what's in it.
+- If the person says how to split it, do exactly that and put the rest in the category that fits the slip best.
+- date as YYYY-MM-DD (null if not printed). card_last4: the last 4 digits of the card if printed, else null. paid_by: card, cash or unknown.
+- store: the shop's name as people say it (for example "Pick n Pay", "Woolworths"), not the legal entity.
+- not_a_receipt: true if the photo isn't a receipt or can't be read; then leave the rest empty.`
+
+function receiptSchema(names: string[]) {
+  return {
+    type: 'object',
+    properties: {
+      not_a_receipt: { type: 'boolean' },
+      store: { type: ['string', 'null'] },
+      date: { type: ['string', 'null'] },
+      total: { type: 'number' },
+      cashback: { type: 'number' },
+      paid_by: { type: 'string', enum: ['card', 'cash', 'unknown'] },
+      card_last4: { type: ['string', 'null'] },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { name: { type: 'string' }, amount: { type: 'number' } },
+          required: ['name', 'amount'], additionalProperties: false,
+        },
+      },
+      parts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            category: names.length ? { type: 'string', enum: names } : { type: 'string' },
+            amount: { type: 'number' },
+            what: { type: 'string' },
+            is_cashback: { type: 'boolean' },
+          },
+          required: ['category', 'amount', 'what', 'is_cashback'], additionalProperties: false,
+        },
+      },
+    },
+    required: ['not_a_receipt', 'store', 'date', 'total', 'cashback', 'paid_by', 'card_last4', 'items', 'parts'],
+    additionalProperties: false,
+  }
+}
+
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+
+async function readReceipt(admin: SupabaseClient, db: SupabaseClient, userId: string, image: unknown, mediaType: unknown, hint: unknown) {
+  const data = String(image ?? '')
+  const type = String(mediaType ?? 'image/jpeg')
+  if (data.length < 100) throw new UserError('No photo came through. Try again.')
+  if (data.length > 7_000_000) throw new UserError('This photo is too large. Try a smaller one.')
+  if (!IMAGE_TYPES.includes(type)) throw new UserError('Use a JPEG or PNG photo of the receipt.')
+  const { client, model } = await prepare(admin, userId)
+
+  const { data: cats, error } = await db.from('cycle_categories').select('name, type').eq('is_active', true).order('name')
+  if (error) throw error
+  const names = [...new Set((cats ?? []).map(c => c.name as string))]
+  const list = (cats ?? []).map(c => `- ${c.name} (${c.type})`).join('\n')
+  const h = String(hint ?? '').trim().slice(0, 300)
+
+  const message = await client.beta.messages.create({
+    model, max_tokens: 8000,
+    system: RECEIPT_SYSTEM,
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: receiptSchema(names) } },
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: type, data } },
+        { type: 'text', text: `Today is ${new Date().toISOString().slice(0, 10)}.\nTheir categories:\n${list || '(none yet)'}${h ? `\n\nHow they want it split: ${h}` : ''}` },
+      ],
+    }],
+    ...fallbackParams(model),
+  } as unknown as Parameters<typeof client.beta.messages.create>[0]) as Anthropic.Beta.BetaMessage
+  const costUsd = await logUsage(admin, userId, 'receipt', model, message.usage)
+
+  if (message.stop_reason === 'refusal') throw new UserError("Claude couldn't read this receipt.")
+  const out = message.content.filter(b => b.type === 'text').map(b => (b as Anthropic.Beta.BetaTextBlock).text).join('')
+  let receipt
+  try { receipt = JSON.parse(out) } catch { throw new UserError("Claude's reading of this receipt was incomplete. Try again.") }
+  if (receipt.not_a_receipt) throw new UserError("That doesn't look like a receipt Claude can read. Try a clearer, flatter photo.")
+  return { receipt, cost_zar: costUsd * ZAR_PER_USD }
 }

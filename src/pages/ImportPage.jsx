@@ -366,8 +366,9 @@ export default function ImportPage() {
       if (bErr) throw bErr
 
       let inserted = 0
+      const newIds = new Map()   // import_hash → id of the line just added
       for (const part of chunk(fresh, INSERT_CHUNK)) {
-        const { error } = await supabase.from('cycle_transactions').insert(part.map(r => ({
+        const { data: added, error } = await supabase.from('cycle_transactions').insert(part.map(r => ({
           user_id: user.id,
           amount: r.amount,
           direction: r.direction,
@@ -383,9 +384,20 @@ export default function ImportPage() {
           import_hash: r.hash,
           import_batch_id: batch.id,
           // cycle_key is filled by the database from your paydays
-        })))
+        }))).select('id, import_hash')
         if (error) throw error
+        ;(added || []).forEach(t => newIds.set(t.import_hash, t.id))
         inserted += part.length
+      }
+
+      // A hand-added expense that was split (a scanned receipt, say) keeps
+      // its split: the parts move to the statement line that replaces it.
+      // Done before the till-cash step so a cash part isn't split out twice.
+      for (const r of fresh.filter(r => r.replaces && newIds.has(r.hash))) {
+        const { error } = await supabase.from('cycle_transaction_splits')
+          .update({ transaction_id: newIds.get(r.hash) })
+          .eq('user_id', user.id).eq('transaction_id', r.replaces.id)
+        if (error) toast(`Imported, but a receipt's split was not kept: ${error.message}`, 'warning', 6000)
       }
 
       // Card purchases with cash drawn at the till: split the cash out of the

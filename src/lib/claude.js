@@ -75,6 +75,35 @@ export async function askClaude(messages, onEvent, { deep = false } = {}) {
   throw new Error('The answer was cut off. Try again.')
 }
 
+// Shrink a phone photo before sending it: Claude reads a slip just as well at
+// 1600px, and a smaller photo is faster and cheaper. Returns base64 JPEG.
+async function shrinkPhoto(file, max = 1600) {
+  const url = URL.createObjectURL(file)
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image()
+      i.onload = () => resolve(i)
+      i.onerror = () => reject(new Error("This photo couldn't be opened. Try a JPEG or PNG."))
+      i.src = url
+    })
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(img.naturalWidth * scale)
+    canvas.height = Math.round(img.naturalHeight * scale)
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height)
+    return canvas.toDataURL('image/jpeg', 0.85).split(',')[1]
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+// Read a till slip photo. hint = how the person wants it split (optional).
+// Resolves with { receipt, cost_zar }; see readReceipt in the server function.
+export async function readReceipt(file, hint = '') {
+  const image = await shrinkPhoto(file)
+  return callClaude('receipt', { image, media_type: 'image/jpeg', hint })
+}
+
 // Tell every open screen that the key or settings changed
 export function claudeChanged() {
   window.dispatchEvent(new Event(CHANGED))

@@ -14,7 +14,9 @@ import { Search } from 'lucide-react'
 import AccountPicker from '../components/ui/AccountPicker'
 import { format } from 'date-fns'
 import { useNavigate } from 'react-router-dom'
-import { FileUp } from 'lucide-react'
+import { FileUp, Camera } from 'lucide-react'
+import ScanReceiptSheet from '../components/expenses/ScanReceiptSheet'
+import { useClaude } from '../lib/claude'
 import { spendAmount } from '../lib/spend'
 import CategoryPicker, { categoryGroups } from '../components/ui/CategoryPicker'
 import { payeeKey } from '../lib/import/categorise'
@@ -34,6 +36,20 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
     const file = e.target.files?.[0]
     e.target.value = ''
     if (file) navigate('/import', { state: { file } })
+  }
+
+  // A photo of a till slip → Claude reads it → check and save
+  const receiptRef = useRef(null)
+  const [receipt, setReceipt] = useState(null)
+  const claude = useClaude()
+  function scanReceipt() {
+    if (!claude.loading && !claude.hasKey) { toast('Add your Claude API key in Settings to scan receipts', 'info'); navigate('/settings'); return }
+    receiptRef.current?.click()
+  }
+  function onReceiptFile(e) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (file) setReceipt(file)
   }
 
   const [editOpen, setEditOpen]       = useState(false)
@@ -178,15 +194,27 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
             ? <span />
             : <h1 style={{ fontFamily: 'var(--font-display)', fontSize: 22, fontWeight: 600, color: 'rgb(var(--c-text))' }}>Transactions</h1>}
           <input ref={importRef} type="file" accept=".csv,text/csv,.pdf,application/pdf" onChange={onImportFile} hidden />
-          <button
-            onClick={() => importRef.current?.click()}
-            className="flex items-center gap-2 tappable"
-            style={{ padding: '9px 14px', borderRadius: 12, background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))',
-              fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', border: 'none' }}
-            aria-label="Import a bank statement"
-          >
-            <FileUp size={16} /> Import statement
-          </button>
+          <input ref={receiptRef} type="file" accept="image/*" onChange={onReceiptFile} hidden />
+          <div className="flex items-center gap-2">
+            <button
+              onClick={scanReceipt}
+              className="flex items-center gap-2 tappable"
+              style={{ padding: '9px 12px', borderRadius: 12, background: 'rgb(var(--c-accent) / 0.12)', color: 'rgb(var(--c-accent))',
+                fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', border: '1px solid rgb(var(--c-accent) / 0.5)' }}
+              aria-label="Scan a receipt"
+            >
+              <Camera size={16} /> Receipt
+            </button>
+            <button
+              onClick={() => importRef.current?.click()}
+              className="flex items-center gap-2 tappable"
+              style={{ padding: '9px 14px', borderRadius: 12, background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))',
+                fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', border: 'none' }}
+              aria-label="Import a bank statement"
+            >
+              <FileUp size={16} /> Import statement
+            </button>
+          </div>
         </div>
         <p style={{ fontFamily: 'Inter, sans-serif', fontSize: 13, color: 'rgb(var(--c-text-3))', marginTop: 2 }}>
           {filtered.length} transaction{filtered.length !== 1 ? 's' : ''} · {formatMoney(totalSpent)} spent
@@ -336,6 +364,8 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
           </button>
         </div>
       </BottomSheet>
+
+      <ScanReceiptSheet file={receipt} onClose={() => setReceipt(null)} />
     </div>
   )
 }
