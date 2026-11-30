@@ -164,7 +164,9 @@ How Cycle works:
 - "Left this cycle" = income - spent - fixed bills still due - loan repayments.
 - Transactions mostly come from imported bank statements; "direction" is in or out and amounts are always positive.
 
-Each question comes with a snapshot of today: the current cycle, the list of cycles, this cycle's budget sheet and the account balances. Answer from the snapshot when it's enough; use the tools only for other cycles, date ranges or individual transactions. Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so. You can only read data; if the person wants a change (a budget amount, a category), tell them where to do it in Cycle: budgets on the Budget tab, categories of a transaction in Activity > Transactions, categories themselves in Settings.`
+Each question comes with a snapshot of today: the current cycle, the list of cycles, this cycle's budget sheet and the account balances. Answer from the snapshot when it's enough; use the tools only for other cycles, date ranges or individual transactions. Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so.
+
+You can't change anything yourself, but you can propose changes with the propose_* tools: a new category, a budget amount, moving transactions to another category, adding an expense, or marking a fixed bill paid. Each proposal is shown to the person as a card with a "Do it" button; nothing changes until they tap it. Propose when they ask for a change or clearly want one; don't propose unasked. After proposing, say in one short line what the card does (they can see the details on the card) and never claim the change is made. For recategorising, find the transactions with search_transactions first and pass their ids. If they want something you can't propose (deleting, renaming, due days, accounts), tell them where to do it: budgets on the Budget tab, a transaction's category in Activity > Transactions, categories in Settings.`
 
 const TOOLS: Anthropic.Tool[] = [
   {
@@ -216,6 +218,74 @@ const TOOLS: Anthropic.Tool[] = [
     description: "The person's accounts (bank, savings, credit card, loan) with the latest known balance from their statements.",
     input_schema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  // Proposals: shown to the person as a card; nothing changes until they tap "Do it"
+  {
+    name: 'propose_create_category',
+    description: 'Propose a new category. Budget is optional (per cycle, from the current cycle).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        type: { type: 'string', enum: ['fixed', 'predicted', 'unplanned', 'once_off', 'income', 'debt', 'transfer'] },
+        budget: { type: 'number', description: 'Rand per cycle; omit for none' },
+        icon: { type: 'string', description: 'One emoji' },
+      },
+      required: ['name', 'type'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_set_budget',
+    description: "Propose a new budget for an existing category. It applies from the given cycle onwards (default: the current cycle); earlier cycles keep theirs.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: 'Category name as in the budget sheet' },
+        amount: { type: 'number', description: 'Rand per cycle' },
+        from_cycle_key: { type: 'string', description: 'YYYY-MM-DD from the cycle list; the current or a later cycle' },
+      },
+      required: ['category', 'amount'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_recategorise',
+    description: 'Propose moving transactions to another category. Get the ids from search_transactions. remember_payee also files future imports from the same payee(s) there.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        transaction_ids: { type: 'array', items: { type: 'string' }, description: 'Up to 100' },
+        category: { type: 'string', description: 'Existing category name' },
+        remember_payee: { type: 'boolean' },
+      },
+      required: ['transaction_ids', 'category', 'remember_payee'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_add_expense',
+    description: 'Propose adding a hand-entered expense (money out), e.g. cash spent. It is matched to the statement line later if one arrives.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        amount: { type: 'number', description: 'Rand, positive' },
+        category: { type: 'string', description: 'Existing category name; omit if unknown' },
+        account: { type: 'string', description: 'Account name; omit for the default account' },
+        date: { type: 'string', description: 'YYYY-MM-DD; omit for today' },
+        note: { type: 'string' },
+      },
+      required: ['amount'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_mark_paid',
+    description: 'Propose ticking a fixed bill as paid this cycle, at its budget or at a different amount.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: 'Fixed bill (category) name' },
+        amount: { type: 'number', description: 'Only if paid a different amount than budgeted' },
+      },
+      required: ['category'], additionalProperties: false,
+    },
+  },
 ]
 
 // The whole streamed answer at once, for apps from before streaming
@@ -244,6 +314,7 @@ const TOOL_STATUS: Record<string, string> = {
 // The answer is sent as it's written, as server-sent events:
 //   {type:'status', text}  while a tool runs
 //   {type:'text', delta}   words of the answer
+//   {type:'action', action} a proposed change, shown as a card
 //   {type:'done', cost_zar} | {type:'error', error}
 // Problems found before anything is sent (no key, limit reached) come back
 // as an ordinary JSON error instead.
@@ -294,10 +365,17 @@ ${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
           const toolUses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use')
           if (response.stop_reason !== 'tool_use' || toolUses.length === 0) break
 
-          send({ type: 'status', text: TOOL_STATUS[toolUses[0].name] ?? 'Looking that up…' })
+          const lookup = toolUses.find(t => !t.name.startsWith('propose_'))
+          if (lookup) send({ type: 'status', text: TOOL_STATUS[lookup.name] ?? 'Looking that up…' })
           messages.push({ role: 'assistant', content: response.content })
           const results = await Promise.all(toolUses.map(async (t) => {
             try {
+              if (t.name.startsWith('propose_')) {
+                // Checked against the person's data, then shown as a card; nothing is saved here
+                const action = await buildProposal(db, t.name, t.input as Record<string, unknown>, cycles)
+                send({ type: 'action', action: { id: t.id, ...action } })
+                return { type: 'tool_result' as const, tool_use_id: t.id, content: 'Shown to the person as a card with a "Do it" button. Nothing has changed yet.' }
+              }
               return { type: 'tool_result' as const, tool_use_id: t.id, content: JSON.stringify(await runTool(db, userId, t.name, t.input as Record<string, unknown>)) }
             } catch (e) {
               return { type: 'tool_result' as const, tool_use_id: t.id, is_error: true, content: e instanceof Error ? e.message : String(e) }
@@ -451,7 +529,7 @@ async function totalsByCategory(db: SupabaseClient, from: unknown, to: unknown) 
 async function searchTransactions(db: SupabaseClient, f: Record<string, unknown>) {
   const limit = Math.min(Math.max(Number(f.limit ?? 50), 1), 200)
   let q = db.from('cycle_transactions')
-    .select('transaction_date, description, amount, direction, account, notes, category:cycle_categories(name, type)')
+    .select('id, transaction_date, description, amount, direction, account, notes, category:cycle_categories(name, type)')
     .order('transaction_date', { ascending: false }).order('id', { ascending: false }).limit(limit)
   if (isDate(f.from_date)) q = q.gte('transaction_date', f.from_date)
   if (isDate(f.to_date)) q = q.lte('transaction_date', f.to_date)
@@ -469,7 +547,7 @@ async function searchTransactions(db: SupabaseClient, f: Record<string, unknown>
   if (error) throw error
   return {
     rows: (data ?? []).map((t: Record<string, unknown>) => ({
-      date: t.transaction_date, description: t.description, amount: num(t.amount), direction: t.direction,
+      id: t.id, date: t.transaction_date, description: t.description, amount: num(t.amount), direction: t.direction,
       account: t.account, category: (t.category as { name?: string } | null)?.name ?? 'Uncategorised', notes: t.notes || undefined,
     })),
     note: (data ?? []).length === limit ? `Showing the newest ${limit}; narrow the search for more.` : undefined,
@@ -486,6 +564,104 @@ async function getAccounts(db: SupabaseClient) {
     return { name: a.name, bank: a.bank, kind: a.kind, latest_balance: data?.[0] ? num(data[0].balance) : null, as_of: data?.[0]?.transaction_date ?? null }
   }))
   return { accounts: rows, note: 'Credit card and loan balances are negative when money is owed.' }
+}
+
+// ── Proposals: checked here, shown as cards, carried out by the app ─────────
+// Nothing is written here. The app does the change (with the person's own
+// access) only when they tap "Do it". An error goes back to Claude so it can
+// put the proposal right.
+type Cycles = { current_cycle_key: unknown; cycles: { cycle_key: unknown }[] }
+
+async function findCategory(db: SupabaseClient, name: unknown) {
+  const wanted = String(name ?? '').trim().toLowerCase()
+  if (!wanted) throw new Error('Say which category')
+  const { data } = await db.from('cycle_categories').select('id, name, type, budget_amount, is_active')
+  const cats = data ?? []
+  const exact = cats.filter(c => c.name.toLowerCase() === wanted)
+  const loose = cats.filter(c => c.is_active && c.name.toLowerCase().includes(wanted))
+  const hit = exact.find(c => c.is_active) ?? exact[0] ?? (loose.length === 1 ? loose[0] : null)
+  if (!hit) throw new Error(loose.length > 1
+    ? `"${name}" matches ${loose.map(c => c.name).join(', ')}; use the exact name`
+    : `There's no category called "${name}". Propose creating it first if that's what they want.`)
+  return hit
+}
+
+async function buildProposal(db: SupabaseClient, tool: string, input: Record<string, unknown>, cycles: Cycles) {
+  const current = String(cycles.current_cycle_key ?? '')
+  const amountOf = (v: unknown) => {
+    const n = Math.round(Number(v) * 100) / 100
+    if (!(n > 0)) throw new Error('The amount must be more than R0')
+    return n
+  }
+
+  switch (tool) {
+    case 'propose_create_category': {
+      const name = String(input.name ?? '').trim()
+      if (!name) throw new Error('The category needs a name')
+      const { data } = await db.from('cycle_categories').select('name, is_active').ilike('name', name)
+      if (data?.length) throw new Error(data[0].is_active
+        ? `"${data[0].name}" already exists`
+        : `"${data[0].name}" exists but was removed; they can restore it in Settings → Categories → Removed`)
+      return {
+        kind: 'create_category', name, type: input.type,
+        budget: input.budget != null ? amountOf(input.budget) : null,
+        icon: typeof input.icon === 'string' && input.icon.trim() ? input.icon.trim().slice(0, 4) : null,
+      }
+    }
+
+    case 'propose_set_budget': {
+      const cat = await findCategory(db, input.category)
+      const from = isDate(input.from_cycle_key) ? String(input.from_cycle_key) : current
+      if (from < current) throw new Error('Budgets can only change from the current cycle onwards')
+      if (!cycles.cycles.some(c => c.cycle_key === from) && from !== current) throw new Error(`${from} isn't one of their cycles; use a cycle_key from the list`)
+      const { data: hist } = await db.from('cycle_category_budgets').select('amount, effective_from')
+        .eq('category_id', cat.id).lte('effective_from', from).order('effective_from', { ascending: false }).limit(1)
+      const was = hist?.[0] ? num(hist[0].amount) : cat.budget_amount != null ? num(cat.budget_amount) : null
+      return { kind: 'set_budget', category_id: cat.id, category: cat.name, from_cycle_key: from, was, amount: amountOf(input.amount) }
+    }
+
+    case 'propose_recategorise': {
+      const cat = await findCategory(db, input.category)
+      const ids = (Array.isArray(input.transaction_ids) ? input.transaction_ids : []).map(String).slice(0, 100)
+      if (!ids.length) throw new Error('Find the transactions with search_transactions and pass their ids')
+      const { data, error } = await db.from('cycle_transactions')
+        .select('id, transaction_date, description, amount, direction, category:cycle_categories(name)').in('id', ids)
+      if (error) throw error
+      const lines = (data ?? []).map((t: Record<string, unknown>) => ({
+        id: t.id, date: t.transaction_date, description: t.description, amount: num(t.amount), direction: t.direction,
+        from: (t.category as { name?: string } | null)?.name ?? 'Uncategorised',
+      })).filter(t => t.from !== cat.name)
+      if (!lines.length) throw new Error(`Those transactions are already in ${cat.name}, or the ids weren't found`)
+      return { kind: 'recategorise', category_id: cat.id, category: cat.name, remember_payee: input.remember_payee === true, lines }
+    }
+
+    case 'propose_add_expense': {
+      const cat = input.category ? await findCategory(db, input.category) : null
+      const { data: accs } = await db.from('cycle_accounts').select('name, is_default, is_active').order('sort_order')
+      const live = (accs ?? []).filter(a => a.is_active !== false)
+      const account = input.account
+        ? live.find(a => a.name.toLowerCase() === String(input.account).toLowerCase())?.name
+        : (live.find(a => a.is_default) ?? live[0])?.name
+      if (!account) throw new Error(`There's no account called "${input.account}". Their accounts: ${live.map(a => a.name).join(', ')}`)
+      const date = isDate(input.date) ? String(input.date) : new Date().toISOString().slice(0, 10)
+      return {
+        kind: 'add_expense', amount: amountOf(input.amount), category_id: cat?.id ?? null, category: cat?.name ?? null,
+        account, date, note: typeof input.note === 'string' ? input.note.trim().slice(0, 200) : null,
+      }
+    }
+
+    case 'propose_mark_paid': {
+      const cat = await findCategory(db, input.category)
+      if (cat.type !== 'fixed') throw new Error(`${cat.name} isn't a fixed bill; only fixed bills can be marked paid`)
+      const { data: hist } = await db.from('cycle_category_budgets').select('amount')
+        .eq('category_id', cat.id).lte('effective_from', current).order('effective_from', { ascending: false }).limit(1)
+      const budget = hist?.[0] ? num(hist[0].amount) : num(cat.budget_amount)
+      const amount = input.amount != null ? amountOf(input.amount) : null
+      return { kind: 'mark_paid', category_id: cat.id, category: cat.name, budget, amount: amount === budget ? null : amount, cycle_key: current }
+    }
+
+    default: throw new Error(`Unknown proposal ${tool}`)
+  }
 }
 
 // ── Statement: any bank, from the PDF's text ───────────────────────────────

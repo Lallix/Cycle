@@ -3,6 +3,9 @@ import { Sparkles, Send, RotateCcw } from 'lucide-react'
 import BottomSheet from '../ui/BottomSheet'
 import { formatMoney } from '../../lib/format'
 import { askClaude, claudeChanged, useClaude } from '../../lib/claude'
+import { describeAction, runAction, actionsSummary } from '../../lib/assistantActions'
+import { useBudget } from '../../context/BudgetContext'
+import { useAuth } from '../../context/AuthContext'
 
 // "Ask Claude": a chat about your own budget. Shown only once you've added
 // your Claude key in Settings. The conversation lasts until you start a new
@@ -19,6 +22,8 @@ const STARTERS = [
 
 export default function AskClaude() {
   const claude = useClaude()
+  const budget = useBudget()
+  const { user } = useAuth()
   const [open, setOpen] = useState(false)
   const [messages, setMessages] = useState([])   // { role, content, cost? }
   const [text, setText] = useState('')
@@ -31,6 +36,24 @@ export default function AskClaude() {
 
   if (!claude.hasKey) return null
 
+  // A card's "Do it" / "Cancel": the app makes the change, not Claude
+  function setActionState(id, state, error) {
+    setMessages(prev => prev.map(m => m.actions?.some(a => a.id === id)
+      ? { ...m, actions: m.actions.map(a => a.id === id ? { ...a, state, error } : a) } : m))
+  }
+  async function doAction(action) {
+    setActionState(action.id, 'running')
+    try {
+      await runAction(action, { ...budget, user })
+      setActionState(action.id, 'done')
+    } catch (err) {
+      setActionState(action.id, 'failed', err.message)
+    }
+  }
+  async function doAll(actions) {
+    for (const a of actions.filter(x => x.state === 'pending')) await doAction(a)   // in order: a new category before its budget
+  }
+
   async function send(question) {
     const q = question.trim()
     if (!q || busy) return
@@ -40,19 +63,23 @@ export default function AskClaude() {
     setError('')
     setStatus('Looking at your figures…')
     setBusy(true)
-    // The answer fills in as Claude writes it
+    // The answer fills in as Claude writes it; proposed changes arrive as cards
     let answer = ''
-    const show = cost => setMessages([...next, { role: 'assistant', content: answer, cost }])
+    const actions = []
+    const show = cost => setMessages([...next, { role: 'assistant', content: answer, cost, actions: [...actions] }])
+    // Earlier cards' outcomes go along, so Claude knows what was done
+    const history = next.map(({ role, content, actions: acts }) => ({ role, content: content + actionsSummary(acts) }))
     try {
-      const cost = await askClaude(next.map(({ role, content }) => ({ role, content })), event => {
+      const cost = await askClaude(history, event => {
         if (event.type === 'status') setStatus(event.text)
         if (event.type === 'text') { answer += event.delta; setStatus(''); show() }
+        if (event.type === 'action') { actions.push({ ...event.action, state: 'pending' }); setStatus(''); show() }
       })
-      if (!answer.trim()) answer = "Claude didn't give an answer. Try again."
+      if (!answer.trim() && !actions.length) answer = "Claude didn't give an answer. Try again."
       show(cost)
       claudeChanged()   // refresh "used this month"
     } catch (err) {
-      if (answer.trim()) {
+      if (answer.trim() || actions.length) {
         show()   // keep what arrived, and say it stopped
         setError(`${err.message} The answer above may be incomplete.`)
       } else {
@@ -108,10 +135,26 @@ export default function AskClaude() {
                 </div>
               ) : (
                 <div key={i}>
-                  <div className="px-4 py-3 rounded-2xl text-sm"
-                    style={{ ...font, background: 'rgb(var(--c-surface-2))', color: 'rgb(var(--c-text))', borderBottomLeftRadius: 6 }}>
-                    <Answer text={m.content} />
-                  </div>
+                  {m.content.trim() && (
+                    <div className="px-4 py-3 rounded-2xl text-sm"
+                      style={{ ...font, background: 'rgb(var(--c-surface-2))', color: 'rgb(var(--c-text))', borderBottomLeftRadius: 6 }}>
+                      <Answer text={m.content} />
+                    </div>
+                  )}
+                  {m.actions?.length > 0 && (
+                    <div className="space-y-2 mt-2">
+                      {m.actions.map(a => (
+                        <ActionCard key={a.id} action={a} cycle={budget.cycle}
+                          onDo={() => doAction(a)} onCancel={() => setActionState(a.id, 'cancelled')} />
+                      ))}
+                      {m.actions.filter(a => a.state === 'pending').length > 1 && (
+                        <button onClick={() => doAll(m.actions)} className="w-full py-2.5 rounded-xl text-sm font-semibold tappable"
+                          style={{ ...font, background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))' }}>
+                          Do all {m.actions.filter(a => a.state === 'pending').length}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {m.cost != null && (
                     <p className="text-xs mt-1 ml-1" style={{ ...font, color: 'rgb(var(--c-text-4))' }}>
                       about {m.cost < 0.1 ? 'under 10c' : formatMoney(m.cost)}
@@ -158,6 +201,44 @@ export default function AskClaude() {
         </div>
       </BottomSheet>
     </>
+  )
+}
+
+// A change Claude proposes. Nothing happens until "Do it"; then the app makes
+// the change with your own access, and the card says it's done.
+function ActionCard({ action, cycle, onDo, onCancel }) {
+  const d = describeAction(action, cycle)
+  const state = action.state
+  const settled = state === 'done' || state === 'cancelled'
+  return (
+    <div className="rounded-2xl" style={{
+      ...font, padding: '12px 14px', background: 'rgb(var(--c-surface))',
+      border: `1px solid ${state === 'done' ? 'rgb(var(--c-positive) / 0.5)' : state === 'failed' ? 'rgb(var(--c-negative) / 0.5)' : 'rgb(var(--c-accent) / 0.35)'}`,
+      opacity: state === 'cancelled' ? 0.55 : 1,
+    }}>
+      <div className="flex items-start gap-2.5">
+        <span style={{ fontSize: 18, lineHeight: '20px', flexShrink: 0 }}>{d.icon}</span>
+        <div className="flex-1 min-w-0">
+          <p className="text-sm font-semibold" style={{ color: 'rgb(var(--c-text))' }}>{d.title}</p>
+          {d.lines.map((l, i) => (
+            <p key={i} className="text-xs" style={{ color: 'rgb(var(--c-text-2))', marginTop: 2, overflowWrap: 'anywhere' }}>{l}</p>
+          ))}
+        </div>
+      </div>
+      {state === 'done' && <p className="text-xs mt-2 font-semibold" style={{ color: 'rgb(var(--c-positive))' }}>✓ {d.done}</p>}
+      {state === 'cancelled' && <p className="text-xs mt-2" style={{ color: 'rgb(var(--c-text-3))' }}>Not done</p>}
+      {state === 'failed' && <p className="text-xs mt-2" style={{ color: 'rgb(var(--c-negative))' }}>{action.error || "Couldn't do that."}</p>}
+      {!settled && (
+        <div className="flex gap-2 mt-3">
+          <button onClick={onCancel} disabled={state === 'running'} className="flex-1 py-2 rounded-xl text-sm tappable"
+            style={{ background: 'rgb(var(--c-surface-2))', color: 'rgb(var(--c-text-2))' }}>Cancel</button>
+          <button onClick={onDo} disabled={state === 'running'} className="flex-1 py-2 rounded-xl text-sm font-semibold tappable"
+            style={{ background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))', opacity: state === 'running' ? 0.6 : 1 }}>
+            {state === 'running' ? 'Doing it…' : state === 'failed' ? 'Try again' : 'Do it'}
+          </button>
+        </div>
+      )}
+    </div>
   )
 }
 

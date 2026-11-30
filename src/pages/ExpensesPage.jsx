@@ -17,8 +17,8 @@ import { useNavigate } from 'react-router-dom'
 import { FileUp } from 'lucide-react'
 import { spendAmount } from '../lib/spend'
 import CategoryPicker, { categoryGroups } from '../components/ui/CategoryPicker'
-import { supabase } from '../lib/supabase'
-import { payeeKey, escapeRegex } from '../lib/import/categorise'
+import { payeeKey } from '../lib/import/categorise'
+import { rememberPayee as savePayeeRule } from '../lib/payeeRules'
 import SplitEditor from '../components/expenses/SplitEditor'
 import { expandSplits, splitsOf } from '../lib/splits'
 
@@ -105,31 +105,11 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
     } catch (e) { toast(e.message, 'error') }
   }
 
-  // "Use this for <payee> from now on": save a payee rule, ranked above the
-  // general rules (only the card-fee and income rules come first), and file
-  // that payee's uncategorised lines too. Returns how many were filed.
+  // "Use this for <payee> from now on" (shared with the assistant's cards)
   async function rememberPayee(description, categoryId) {
-    const key = payeeKey(description)
-    const pattern = escapeRegex(key)
-    const { data: existing, error: rErr } = await supabase.from('cycle_payee_rules')
-      .select('id').eq('user_id', user.id).eq('pattern', pattern)
-    if (rErr) throw rErr
-    const rule = { category_id: categoryId, priority: 8, is_active: true, notes: 'Set when editing a transaction' }
-    const { error } = existing?.length
-      ? await supabase.from('cycle_payee_rules').update(rule).in('id', existing.map(r => r.id))
-      : await supabase.from('cycle_payee_rules').insert({ user_id: user.id, pattern, ...rule })
-    if (error) throw error
-
-    const { data: loose, error: lErr } = await supabase.from('cycle_transactions')
-      .select('id, description').eq('user_id', user.id).is('category_id', null).not('description', 'is', null)
-    if (lErr) throw lErr
-    const ids = (loose || []).filter(t => payeeKey(t.description) === key).map(t => t.id)
-    if (ids.length) {
-      const { error: uErr } = await supabase.from('cycle_transactions').update({ category_id: categoryId }).in('id', ids)
-      if (uErr) throw uErr
-      await refresh()
-    }
-    return ids.length
+    const filed = await savePayeeRule(user.id, description, categoryId)
+    if (filed) await refresh()
+    return filed
   }
 
   function handleEdit(tx) {
