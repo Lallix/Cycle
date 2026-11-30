@@ -204,21 +204,23 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
           <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onReceiptFile} hidden />
         </div>
         {/* Two equal buttons that always fit the screen, whatever the text size */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: embedded ? 0 : 10 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: embedded ? 12 : 14 }}>
           {[
             { onClick: scanReceipt, Icon: Camera, text: 'Scan receipt', label: 'Scan a receipt', solid: false },
             { onClick: () => importRef.current?.click(), Icon: FileUp, text: 'Import statement', label: 'Import a bank statement', solid: true },
           ].map(({ onClick, Icon, text, label, solid }) => (
             <button key={text} onClick={onClick} aria-label={label} className="flex items-center justify-center gap-1.5"
-              style={{ minWidth: 0, padding: '8px 10px', borderRadius: 11, fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', cursor: 'pointer',
+              style={{ minWidth: 0, padding: '6px 10px', borderRadius: 10, fontSize: 12.5, fontWeight: 600, fontFamily: 'Inter, sans-serif', cursor: 'pointer',
+                // Raised like the theme's other buttons (the solid one gets it from globals.css)
+                ...(solid ? {} : { boxShadow: 'inset 0 2px 0 rgb(255 255 255 / 0.45), inset 0 -4px 0 rgb(var(--c-accent) / 0.18), 0 8px 18px rgb(var(--c-accent) / 0.15)' }),
                 background: solid ? 'rgb(var(--c-accent))' : 'rgb(var(--c-accent) / 0.12)', color: solid ? 'rgb(var(--c-bg))' : 'rgb(var(--c-accent))',
                 border: solid ? '1px solid transparent' : '1px solid rgb(var(--c-accent) / 0.5)' }}>
-              <Icon size={15} style={{ flexShrink: 0 }} />
+              <Icon size={14} style={{ flexShrink: 0 }} />
               <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{text}</span>
             </button>
           ))}
         </div>
-        <p style={{ fontFamily: 'Inter, sans-serif', fontSize: 13, color: 'rgb(var(--c-text-3))', marginTop: 8 }}>
+        <p style={{ fontFamily: 'Inter, sans-serif', fontSize: 13, color: 'rgb(var(--c-text-3))', marginTop: 14 }}>
           {filtered.length} transaction{filtered.length !== 1 ? 's' : ''} · {formatMoney(totalSpent)} spent
         </p>
       </div>
