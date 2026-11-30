@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Plus, X, Sparkles, ChevronDown, ScanLine } from 'lucide-react'
+import { Plus, X, Sparkles, ChevronDown, ScanLine, AlertTriangle } from 'lucide-react'
 import { format } from 'date-fns'
 import { useBudget } from '../../context/BudgetContext'
 import { useToast } from '../ui/Toast'
@@ -8,6 +8,9 @@ import AccountPicker from '../ui/AccountPicker'
 import CategoryPicker, { categoryGroups } from '../ui/CategoryPicker'
 import { readReceipt } from '../../lib/claude'
 import { formatMoney } from '../../lib/format'
+import { supabase } from '../../lib/supabase'
+import { findReceiptMatches, RECEIPT_MATCH_DAYS } from '../../lib/receiptMatch'
+import { shiftDate } from '../../lib/import/matchManual'
 
 // Scan a till slip: Claude reads the photo and shares the total across your
 // categories (one part, or several when some lines clearly belong elsewhere).
@@ -50,6 +53,7 @@ export default function ScanReceiptSheet({ file, onClose }) {
   const [form, setForm] = useState({ store: '', date: today(), total: '', account: '' })
   const [parts, setParts] = useState([])
   const [saving, setSaving] = useState(false)
+  const [matches, setMatches] = useState(null)   // lines that may already be this receipt
 
   const groups = useMemo(() => categoryGroups(categories), [categories])
   const byName = useMemo(() => new Map(categories.map(c => [c.name.toLowerCase(), c.id])), [categories])
@@ -65,6 +69,7 @@ export default function ScanReceiptSheet({ file, onClose }) {
 
   async function read(h) {
     setStep('reading')
+    setMatches(null)
     try {
       const { receipt: r, cost_zar } = await readReceipt(file, h)
       setCost(c => (c || 0) + (cost_zar || 0))
@@ -86,7 +91,7 @@ export default function ScanReceiptSheet({ file, onClose }) {
   const sum = round2(parts.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0))
   const gap = round2(total - sum)
   const set = (i, patch) => setParts(ps => ps.map((p, j) => (j === i ? { ...p, ...patch } : p)))
-  const field = (k, v) => setForm(f => ({ ...f, [k]: v }))
+  const field = (k, v) => { setForm(f => ({ ...f, [k]: v })); setMatches(null) }
 
   // Everything in one category (e.g. "it was all groceries")
   function allIn(categoryId) {
@@ -94,7 +99,19 @@ export default function ScanReceiptSheet({ file, onClose }) {
     setParts([{ category_id: categoryId, amount: String(total), note: '', cashback: false }])
   }
 
-  async function save() {
+  // Is it already in Cycle? (a statement that's already imported, or the
+  // same slip scanned before)
+  async function alreadyIn() {
+    const { data, error } = await supabase.from('cycle_transactions')
+      .select('id, transaction_date, amount, description, notes, account, source')
+      .eq('direction', 'out')
+      .gte('transaction_date', shiftDate(form.date, -RECEIPT_MATCH_DAYS))
+      .lte('transaction_date', shiftDate(form.date, RECEIPT_MATCH_DAYS))
+    if (error) throw error
+    return findReceiptMatches({ total, date: form.date, store: form.store }, data || [])
+  }
+
+  async function save(anyway = false) {
     if (!(total > 0)) { toast('Enter the total', 'error'); return }
     const clean = parts.filter(p => parseFloat(p.amount) > 0)
     if (!clean.length) { toast('Add at least one category', 'error'); return }
@@ -107,6 +124,10 @@ export default function ScanReceiptSheet({ file, onClose }) {
     const [main, ...rest] = order
     setSaving(true)
     try {
+      if (!anyway) {
+        const found = await alreadyIn()
+        if (found.length) { setMatches(found); return }
+      }
       const tx = await addTransaction({
         amount: total, category_id: main.category_id, account: form.account,
         date: form.date, notes: form.store.trim() || 'Receipt',
@@ -243,11 +264,48 @@ export default function ScanReceiptSheet({ file, onClose }) {
               </div>
             )}
 
-            <button onClick={save} disabled={saving}
+            {matches?.length > 0 && (
+              <div style={{ padding: 14, borderRadius: 14, border: '1px solid rgb(var(--c-warning, 234 179 8) / 0.6)', background: 'rgb(var(--c-warning, 234 179 8) / 0.1)' }}>
+                <div className="flex items-center gap-2" style={{ fontFamily: 'Inter, sans-serif', fontSize: 14, fontWeight: 600, color: 'rgb(var(--c-text))' }}>
+                  <AlertTriangle size={16} color="rgb(var(--c-warning, 234 179 8))" /> This may already be in Cycle
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                  {matches.slice(0, 3).map(m => (
+                    <div key={m.id} style={{ padding: '8px 10px', borderRadius: 10, background: 'rgb(var(--c-surface-2))' }}>
+                      <div className="flex justify-between gap-3" style={{ ...small, color: 'rgb(var(--c-text))', fontSize: 13 }}>
+                        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.description || m.notes || 'Expense'}</span>
+                        <span style={{ flexShrink: 0, fontWeight: 600 }}>{formatMoney(m.amount)}</span>
+                      </div>
+                      <div style={{ ...small, fontSize: 11, marginTop: 2 }}>
+                        {format(new Date(m.transaction_date + 'T00:00:00'), 'd MMM')} · {m.account || 'no account'} · {m.source === 'import' ? 'from your statement' : 'added by hand'}
+                        {m.why === 'part' && ' · same shop, part of this slip'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <p style={{ ...small, marginTop: 8 }}>
+                  {matches[0].why === 'part'
+                    ? `If you paid the rest another way (e.g. a company card), only ${formatMoney(matches[0].amount)} was yours and it's already counted.`
+                    : 'Saving the receipt as well would count this spend twice.'}
+                </p>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 10 }}>
+                  <button onClick={onClose} className="tappable"
+                    style={{ padding: '10px 8px', borderRadius: 11, border: 0, background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))', fontFamily: 'Inter, sans-serif', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                    It's in, don't save
+                  </button>
+                  <button onClick={() => save(true)} disabled={saving} className="tappable"
+                    style={{ padding: '10px 8px', borderRadius: 11, border: '0.5px solid rgb(var(--c-border-strong))', background: 'rgb(var(--c-surface-2))', color: 'rgb(var(--c-text))', fontFamily: 'Inter, sans-serif', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                    Save anyway
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!matches?.length && <button onClick={() => save()} disabled={saving}
               style={{ width: '100%', padding: '15px 0', background: saving ? 'rgb(var(--c-accent-dark))' : 'rgb(var(--c-accent))', borderRadius: 14, border: 'none',
                 fontFamily: 'var(--font-display)', fontSize: 15, fontWeight: 600, color: 'rgb(var(--c-bg))', cursor: saving ? 'not-allowed' : 'pointer' }}>
               {saving ? 'Saving…' : `Save ${total > 0 ? formatMoney(total) : 'expense'}`}
-            </button>
+            </button>}
             {cost != null && <p style={{ ...small, fontSize: 11, textAlign: 'center', marginTop: -6 }}>Read by Claude · about {formatMoney(cost)}</p>}
           </>
         )}
