@@ -14,7 +14,7 @@ import { Search } from 'lucide-react'
 import AccountPicker from '../components/ui/AccountPicker'
 import { format } from 'date-fns'
 import { useNavigate } from 'react-router-dom'
-import { FileUp, Camera } from 'lucide-react'
+import { FileUp, Camera, Image as ImageIcon } from 'lucide-react'
 import ScanReceiptSheet from '../components/expenses/ScanReceiptSheet'
 import { useClaude } from '../lib/claude'
 import { spendAmount } from '../lib/spend'
@@ -39,12 +39,18 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
   }
 
   // A photo of a till slip → Claude reads it → check and save
-  const receiptRef = useRef(null)
+  const receiptRef = useRef(null)   // choose a photo
+  const cameraRef = useRef(null)    // take a photo (opens the camera straight away)
   const [receipt, setReceipt] = useState(null)
+  const [receiptMenu, setReceiptMenu] = useState(false)
   const claude = useClaude()
   function scanReceipt() {
     if (!claude.loading && !claude.hasKey) { toast('Add your Claude API key in Settings to scan receipts', 'info'); navigate('/settings'); return }
-    receiptRef.current?.click()
+    setReceiptMenu(true)
+  }
+  function pickReceipt(ref) {
+    setReceiptMenu(false)
+    ref.current?.click()
   }
   function onReceiptFile(e) {
     const file = e.target.files?.[0]
@@ -195,6 +201,7 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
             : <h1 style={{ fontFamily: 'var(--font-display)', fontSize: 22, fontWeight: 600, color: 'rgb(var(--c-text))' }}>Transactions</h1>}
           <input ref={importRef} type="file" accept=".csv,text/csv,.pdf,application/pdf" onChange={onImportFile} hidden />
           <input ref={receiptRef} type="file" accept="image/*" onChange={onReceiptFile} hidden />
+          <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={onReceiptFile} hidden />
           <div className="flex items-center gap-2">
             <button
               onClick={scanReceipt}
@@ -362,6 +369,24 @@ export default function ExpensesPage({ embedded = false, cycleIndex: cycleProp, 
           >
             {saving ? 'Saving...' : 'Save changes'}
           </button>
+        </div>
+      </BottomSheet>
+
+      <BottomSheet open={receiptMenu} onClose={() => setReceiptMenu(false)} title="Scan receipt">
+        <div style={{ padding: '0 20px 32px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {[[cameraRef, Camera, 'Take a photo', 'Opens the camera'], [receiptRef, ImageIcon, 'Choose a photo', 'From your gallery or files']].map(([ref, Icon, title, sub]) => (
+            <button key={title} onClick={() => pickReceipt(ref)} className="tappable flex items-center gap-3"
+              style={{ width: '100%', padding: '14px 16px', borderRadius: 14, border: '0.5px solid rgb(var(--c-border-strong))',
+                background: 'rgb(var(--c-surface-2))', cursor: 'pointer', textAlign: 'left' }}>
+              <span style={{ width: 38, height: 38, borderRadius: 12, background: 'rgb(var(--c-accent) / 0.12)', display: 'grid', placeItems: 'center', flexShrink: 0 }}>
+                <Icon size={19} color="rgb(var(--c-accent))" />
+              </span>
+              <span>
+                <span style={{ display: 'block', fontFamily: 'Inter, sans-serif', fontSize: 15, fontWeight: 600, color: 'rgb(var(--c-text))' }}>{title}</span>
+                <span style={{ display: 'block', fontFamily: 'Inter, sans-serif', fontSize: 12, color: 'rgb(var(--c-text-3))' }}>{sub}</span>
+              </span>
+            </button>
+          ))}
         </div>
       </BottomSheet>
 
