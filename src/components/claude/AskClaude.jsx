@@ -176,7 +176,7 @@ export default function AskClaude() {
           {error && <p className="text-xs mt-3" style={{ ...font, color: 'rgb(var(--c-negative))' }}>{error}</p>}
 
           <form onSubmit={e => { e.preventDefault(); send(text) }} className="flex gap-2 mt-4 sticky bottom-0 pt-2"
-            style={{ background: 'rgb(var(--c-surface))' }}>
+            style={{ background: 'rgb(var(--c-surface))', paddingBottom: 'max(env(safe-area-inset-bottom), 16px)' }}>
             {messages.length > 0 && (
               <button type="button" onClick={() => { setMessages([]); setError('') }} aria-label="New chat"
                 className="flex-shrink-0 w-11 h-11 rounded-xl flex items-center justify-center"
