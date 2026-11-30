@@ -27,11 +27,12 @@ export async function callClaude(action, payload = {}) {
   return data
 }
 
-// Ask Claude, receiving the answer as it's written. onEvent gets
+// Ask Claude, receiving the answer as it's written. deep = think harder
+// (planning questions get that automatically). onEvent gets
 // { type: 'status', text } while it looks something up and
 // { type: 'text', delta } for each piece of the answer. Resolves with the
 // cost in Rand when the answer is complete.
-export async function askClaude(messages, onEvent) {
+export async function askClaude(messages, onEvent, { deep = false } = {}) {
   const { data: { session } } = await supabase.auth.getSession()
   let res
   try {
@@ -42,7 +43,7 @@ export async function askClaude(messages, onEvent) {
         Authorization: `Bearer ${session?.access_token}`,
         apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
       },
-      body: JSON.stringify({ action: 'ask', messages, stream: true }),
+      body: JSON.stringify({ action: 'ask', messages, stream: true, deep }),
     })
   } catch {
     throw new Error('Claude could not be reached. Check your connection and try again.')

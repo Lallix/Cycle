@@ -9,8 +9,9 @@
 //   save_key   { key }                    check the key with Anthropic, then store it
 //   remove_key {}
 //   settings   { model?, monthly_limit_zar? }
-//   ask        { messages: [{ role, content }], stream? }   chat about the budget (tools below);
-//              with stream: true the answer arrives as it's written (server-sent events)
+//   ask        { messages: [{ role, content }], stream?, deep? }   chat about the budget (tools below);
+//              with stream: true the answer arrives as it's written (server-sent events);
+//              deep: true = think harder (planning questions get that automatically)
 //   statement  { text, file_name }        read any bank's statement text into lines
 
 import Anthropic from 'npm:@anthropic-ai/sdk@1.4.0'
@@ -58,7 +59,7 @@ Deno.serve(async (req) => {
       case 'remove_key': return json(await removeKey(admin, user.id))
       case 'settings':   return json(await saveSettings(admin, user.id, body))
       case 'ask':        return body.stream
-        ? await askStream(admin, asUser, user.id, body.messages)
+        ? await askStream(admin, asUser, user.id, body.messages, body.deep === true)
         : json(await collect(await askStream(admin, asUser, user.id, body.messages)))   // apps from before streaming
       case 'statement':  return json(await readStatement(admin, user.id, body.text, body.file_name))
       default:           throw new UserError('Unknown action')
@@ -164,7 +165,16 @@ How Cycle works:
 - "Left this cycle" = income - spent - fixed bills still due - loan repayments.
 - Transactions mostly come from imported bank statements; "direction" is in or out and amounts are always positive.
 
-Each question comes with a snapshot of today: the current cycle, the list of cycles, this cycle's budget sheet and the account balances. Answer from the snapshot when it's enough; use the tools only for other cycles, date ranges or individual transactions. Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so.
+Each question comes with a snapshot of today: the cycles (with the next payday), this cycle's budget sheet, each category over the last 3 cycles with its average, fixed bills still due before payday, what needs a look (till cash to sort, uncategorised spending), big spends of the last 35 days, and the account balances. Answer from the snapshot when it's enough; use the tools only for older cycles, date ranges or individual transactions.
+
+Be a sharp, practical money coach, not just a calculator:
+- Put numbers in context: compare with the 3-cycle average and the budget, and say whether it's normal or unusual.
+- For "can I afford" and "will I make it" questions, work forward: money in the accounts and income still to come, minus bills due before payday and the usual spending for the days left; say how much room is left and what it depends on.
+- Spot what matters: a category running well ahead of its usual pace, a bill due before the money is there, a big or unusual spend, cash that still needs sorting. Mention it briefly when it's relevant to the question.
+- When something should change (a budget that's always exceeded, transactions in the wrong place), say what you'd change and offer to set it up; propose the card when they say yes or have asked for changes.
+- Be honest about uncertainty (statements not imported yet, a cycle that's just started).
+
+Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so.
 
 You can't change anything yourself, but you can propose changes with the propose_* tools: a new category, a budget amount, moving transactions to another category, adding an expense, or marking a fixed bill paid. Each proposal is shown to the person as a card with a "Do it" button; nothing changes until they tap it. Propose when they ask for a change or clearly want one; don't propose unasked. After proposing, say in one short line what the card does (they can see the details on the card) and never claim the change is made. For recategorising, find the transactions with search_transactions first and pass their ids. If they want something you can't propose (deleting, renaming, due days, accounts), tell them where to do it: budgets on the Budget tab, a transaction's category in Activity > Transactions, categories in Settings.`
 
@@ -318,7 +328,7 @@ const TOOL_STATUS: Record<string, string> = {
 //   {type:'done', cost_zar} | {type:'error', error}
 // Problems found before anything is sent (no key, limit reached) come back
 // as an ordinary JSON error instead.
-async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: string, history: unknown) {
+async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: string, history: unknown, deep = false) {
   if (!Array.isArray(history) || history.length === 0) throw new UserError('Ask a question first')
   const messages: Anthropic.Beta.BetaMessageParam[] = history.slice(-20).map((m: { role: string; content: unknown }) => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
@@ -328,18 +338,15 @@ async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: stri
 
   const { client, model } = await prepare(admin, userId)
   // Today's snapshot goes in with the question, so most answers need no tools
-  const cycles = await getCycles(db, userId)
-  const [sheet, accounts] = await Promise.all([
-    cycles.current_cycle_key ? getBudgetSheet(db, cycles.current_cycle_key) : null,
-    getAccounts(db),
-  ])
+  const { cycles, snapshot } = await buildSnapshot(db, userId)
   const today = new Date().toISOString().slice(0, 10)
   const system = [
     { type: 'text' as const, text: ASK_SYSTEM, cache_control: { type: 'ephemeral' as const } },
-    { type: 'text' as const, text: `Today is ${today}.
-Snapshot:
-${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
+    // Cached too, so follow-up questions in the same chat reuse it
+    { type: 'text' as const, text: `Today is ${today}.\nSnapshot:\n${JSON.stringify(snapshot)}`, cache_control: { type: 'ephemeral' as const } },
   ]
+  // Planning and advice get deeper thinking; quick facts stay fast
+  const effort = deep || isPlanningQuestion(messages) ? 'high' : 'low'
 
   const enc = new TextEncoder()
   const body = new ReadableStream({
@@ -351,9 +358,10 @@ ${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
           if (round > 0) send({ type: 'text', delta: '\n\n' })
           const stream = client.beta.messages.stream({
             model, max_tokens: 16000, system, tools: TOOLS, messages,
-            output_config: { effort: 'low' },
+            output_config: { effort },
             ...fallbackParams(model),
           } as unknown as Parameters<typeof client.beta.messages.stream>[0])
+          if (round === 0 && effort === 'high') send({ type: 'status', text: 'Thinking it through…' })
           stream.on('text', (delta: string) => send({ type: 'text', delta }))
           const response = await stream.finalMessage()
           costUsd += await logUsage(admin, userId, 'ask', model, response.usage)
@@ -393,6 +401,76 @@ ${JSON.stringify({ cycles, current_budget_sheet: sheet, accounts })}` },
     },
   })
   return new Response(body, { headers: { ...cors, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' } })
+}
+
+// Questions about the future or what to do get deeper thinking
+const PLANNING = /\b(plan|planning|should i|afford|save|saving|budget for|next (month|cycle|payday)|december|january|holiday|cut|reduce|trim|advice|advise|suggest|recommend|strategy|why|trend|compare|over the (last|past)|on track|behind|catch up|debt|pay off|emergency)\b/i
+function isPlanningQuestion(messages: Anthropic.Beta.BetaMessageParam[]) {
+  const last = [...messages].reverse().find(m => m.role === 'user')
+  return typeof last?.content === 'string' && PLANNING.test(last.content)
+}
+
+// Everything Claude gets up front: today's cycle, how the last 3 cycles went,
+// what's due before payday, what needs a look, and big recent spends.
+async function buildSnapshot(db: SupabaseClient, userId: string) {
+  const cycles = await getCycles(db, userId)
+  const current = cycles.current_cycle_key as string | null
+  const past = cycles.cycles.map(c => c.cycle_key as string).filter(k => current && k < current).slice(0, 3)
+  const next = [...cycles.cycles].reverse().find(c => current && (c.cycle_key as string) > current)?.cycle_key as string | undefined
+  const since = new Date(Date.now() - 35 * 864e5).toISOString().slice(0, 10)
+
+  const [sheet, pastSheets, accounts, reviews, big] = await Promise.all([
+    current ? getBudgetSheet(db, current) : null,
+    Promise.all(past.map(k => getBudgetSheet(db, k))),
+    getAccounts(db),
+    db.from('cycle_transaction_splits').select('amount, note, source, transaction:cycle_transactions(transaction_date, description)').eq('needs_review', true).limit(10),
+    db.from('cycle_transactions').select('transaction_date, description, amount, category:cycle_categories(name, type)')
+      .eq('direction', 'out').gte('transaction_date', since).gte('amount', 500).order('amount', { ascending: false }).limit(15),
+  ])
+
+  // Each category's actual in the last 3 cycles, oldest first, next to this cycle
+  const history: Record<string, unknown> = {}
+  pastSheets.slice().reverse().forEach((s, i) => s.rows.forEach(r => {
+    const h = (history[r.category as string] ??= { type: r.type, last_3_cycles: [0, 0, 0] }) as { last_3_cycles: number[] }
+    h.last_3_cycles[i] = r.type === 'fixed' && 'paid' in r ? (r as { paid: number }).paid : r.actual
+  }))
+  Object.values(history).forEach(h => {
+    const v = (h as { last_3_cycles: number[] }).last_3_cycles
+    ;(h as Record<string, unknown>).average = Math.round(v.reduce((a, b) => a + b, 0) / Math.max(1, past.length))
+  })
+
+  // Fixed bills still unpaid whose due day falls before the next payday
+  const dueBeforePayday = (sheet?.rows ?? [])
+    .filter(r => r.type === 'fixed' && 'paid' in r && !(r as { paid: number }).paid && (r as { due_day?: number }).due_day && (r.budget ?? 0) > 0)
+    .map(r => {
+      const d = (r as { due_day: number }).due_day
+      const start = new Date(current + 'T00:00:00Z')
+      const due = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + (d >= start.getUTCDate() ? 0 : 1), d))
+      return { bill: r.category, amount: r.budget, due: due.toISOString().slice(0, 10) }
+    })
+    .filter(b => !next || b.due < next)
+    .sort((a, b) => a.due.localeCompare(b.due))
+
+  const uncategorised = (sheet?.rows ?? []).find(r => r.category === 'Uncategorised')?.actual ?? 0
+  const snapshot = {
+    cycles: { ...cycles, next_payday: next ?? null },
+    current_budget_sheet: sheet,
+    last_3_cycles_by_category: { cycles: past.slice().reverse(), note: 'actual per cycle (spent; received for income; paid for fixed bills), oldest first', categories: history },
+    fixed_bills_due_before_payday: dueBeforePayday,
+    needs_a_look: {
+      till_cash_to_sort: (reviews.data ?? []).map((s: Record<string, unknown>) => {
+        const t = s.transaction as { transaction_date?: string; description?: string } | null
+        return { date: t?.transaction_date, description: t?.description, cash_amount: num(s.amount) }
+      }),
+      uncategorised_this_cycle: uncategorised,
+    },
+    big_spends_last_35_days: (big.data ?? [])
+      .filter((t: Record<string, unknown>) => (t.category as { type?: string } | null)?.type !== 'transfer')
+      .slice(0, 8)
+      .map((t: Record<string, unknown>) => ({ date: t.transaction_date, description: t.description, amount: num(t.amount), category: (t.category as { name?: string } | null)?.name ?? 'Uncategorised' })),
+    accounts,
+  }
+  return { cycles, snapshot }
 }
 
 // ── Tools: read the person's own data (RLS applies) ────────────────────────

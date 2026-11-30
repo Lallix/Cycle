@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { Sparkles, Send, RotateCcw } from 'lucide-react'
+import { Sparkles, Send, RotateCcw, Brain } from 'lucide-react'
 import BottomSheet from '../ui/BottomSheet'
 import { formatMoney } from '../../lib/format'
 import { askClaude, claudeChanged, useClaude } from '../../lib/claude'
@@ -14,9 +14,9 @@ import { useAuth } from '../../context/AuthContext'
 const font = { fontFamily: 'Inter, sans-serif' }
 
 const STARTERS = [
-  "What's left this cycle, and what's still due?",
-  'Where am I over budget this cycle?',
-  'What did I spend on groceries over the last 3 cycles?',
+  'Will I make it to payday?',
+  'Where am I spending more than usual?',
+  "What's due before payday, and is it covered?",
   'Can I afford R2,000 before payday?',
 ]
 
@@ -30,6 +30,7 @@ export default function AskClaude() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')        // what Claude is doing before words arrive
+  const [deep, setDeep] = useState(false)         // "Think harder" (planning questions get it anyway)
   const endRef = useRef(null)
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy, status, open])
@@ -74,7 +75,7 @@ export default function AskClaude() {
         if (event.type === 'status') setStatus(event.text)
         if (event.type === 'text') { answer += event.delta; setStatus(''); show() }
         if (event.type === 'action') { actions.push({ ...event.action, state: 'pending' }); setStatus(''); show() }
-      })
+      }, { deep })
       if (!answer.trim() && !actions.length) answer = "Claude didn't give an answer. Try again."
       show(cost)
       claudeChanged()   // refresh "used this month"
@@ -183,8 +184,18 @@ export default function AskClaude() {
                 <RotateCcw size={16} />
               </button>
             )}
+            <button type="button" onClick={() => setDeep(d => !d)} aria-pressed={deep}
+              aria-label="Think harder" title={deep ? 'Thinking harder: on' : 'Think harder (slower, a bit more expensive)'}
+              className="flex-shrink-0 w-11 h-11 rounded-xl flex items-center justify-center transition-colors"
+              style={{
+                background: deep ? 'rgb(var(--c-accent) / 0.15)' : 'rgb(var(--c-surface-2))',
+                color: deep ? 'rgb(var(--c-accent))' : 'rgb(var(--c-text-3))',
+                border: `0.5px solid ${deep ? 'rgb(var(--c-accent) / 0.6)' : 'transparent'}`,
+              }}>
+              <Brain size={17} />
+            </button>
             <input
-              value={text} onChange={e => setText(e.target.value)} placeholder="Ask about your money…"
+              value={text} onChange={e => setText(e.target.value)} placeholder={deep ? 'Think it through…' : 'Ask about your money…'}
               aria-label="Your question" disabled={busy}
               className="flex-1 min-w-0"
               style={{
