@@ -54,7 +54,6 @@ export default function RecentExpenses() {
             const acc    = accountStyleForTx(tx, accounts)
             const name   = cat?.name   || (tx.category_id ? 'Category' : 'Unbudgeted')
             const icon   = cat?.icon   || '💳'
-            const colour = cat?.colour || '#888'
 
             return (
               <div
@@ -71,7 +70,7 @@ export default function RecentExpenses() {
                 <div style={{
                   width: 38, height: 38, borderRadius: 11, flexShrink: 0,
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  fontSize: 18, background: `${colour}18`,
+                  fontSize: 18, background: 'rgb(var(--c-accent) / 0.09)',
                 }}>
                   {icon}
                 </div>

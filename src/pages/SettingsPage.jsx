@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useBudget } from '../context/BudgetContext'
 import { useToast } from '../components/ui/Toast'
-import { formatMoney, COLOR_OPTIONS, getAccountConfig, accountStyle } from '../lib/format'
+import { formatMoney, getAccountConfig, accountStyle } from '../lib/format'
 import PageHeader from '../components/ui/PageHeader'
 import BankLogo from '../components/ui/BankLogo'
 import CategorySortToggle, { useCategorySort, sortCategories } from '../components/ui/CategorySort'
@@ -33,7 +33,7 @@ const BANK_OPTIONS = [
 
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
-const BLANK_CAT = { name: '', icon: '🛒', colour: 'rgb(var(--c-accent))', type: 'predicted' }
+const BLANK_CAT = { name: '', icon: '🛒', type: 'predicted' }
 
 export default function SettingsPage() {
   const { user, profile, signOut, updateProfile, biometricAvailable, biometricEnabled, registerBiometric, disableBiometric } = useAuth()
@@ -131,7 +131,6 @@ export default function SettingsPage() {
     setCatForm({
       name:          cat.name,
       icon:          cat.icon || '💳',
-      colour:        cat.colour || 'rgb(var(--c-accent))',
       type:          cat.type || 'predicted',
     })
     setCatOpen(true)
@@ -144,7 +143,6 @@ export default function SettingsPage() {
       const payload = {
         name:          catForm.name.trim(),
         icon:          catForm.icon,
-        colour:        catForm.colour,
         type:          catForm.type,
       }
       if (editingCat) {
@@ -594,20 +592,6 @@ export default function SettingsPage() {
             <p style={{ fontFamily: 'Inter, sans-serif', fontSize: 11, color: 'rgb(var(--c-text-4))', marginTop: 6 }}>
               Which section of the Budget screen it sits in. Once-off, debt and transfers stay out of the budget.
             </p>
-          </div>
-
-          <div>
-            <label className="text-xs text-muted uppercase tracking-widest block mb-2">Colour</label>
-            <div className="flex gap-2 flex-wrap">
-              {COLOR_OPTIONS.map(col => (
-                <button
-                  key={col}
-                  onClick={() => setCatForm(f => ({ ...f, colour: col }))}
-                  className={`w-8 h-8 rounded-full border-2 transition-all ${catForm.colour === col ? 'border-white scale-110' : 'border-transparent'}`}
-                  style={{ backgroundColor: col }}
-                />
-              ))}
-            </div>
           </div>
 
           <Button variant="primary" size="lg" onClick={saveCat} disabled={saving} className="w-full">

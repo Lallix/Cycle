@@ -21,7 +21,6 @@ export default function ExpenseItem({ transaction, onDelete, onEdit }) {
   const acc     = accountStyleForTx(transaction, accounts)
   const catName = cat?.name   || (transaction.category_id ? 'Category' : 'Unbudgeted')
   const catIcon = cat?.icon   || '💳'
-  const catColor = cat?.colour || '#888'
   const parts   = transaction.cycle_transaction_splits || []   // split parts (lib/splits.js)
 
   function onTouchStart(e) {
@@ -135,7 +134,7 @@ export default function ExpenseItem({ transaction, onDelete, onEdit }) {
         <div style={{
           width: 40, height: 40, borderRadius: 12, flexShrink: 0,
           display: 'flex', alignItems: 'center', justifyContent: 'center',
-          fontSize: 18, background: `${catColor}18`,
+          fontSize: 18, background: 'rgb(var(--c-accent) / 0.09)',
         }}>
           {catIcon}
         </div>

@@ -79,11 +79,6 @@ export const EMOJI_OPTIONS = [
   '✈️','🎮','📺','🏋️','☕','💳','🛡️','💰','❓','🎁',
 ]
 
-export const COLOR_OPTIONS = [
-  'rgb(var(--c-accent))','rgb(var(--c-positive))','rgb(var(--c-negative))','rgb(var(--c-warning))','#9B59B6',
-  '#E91E63','#00BCD4','#4CAF50','#FF9800','#607D8B',
-]
-
 export function getGreeting(name) {
   const h = new Date().getHours()
   const greet = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'
