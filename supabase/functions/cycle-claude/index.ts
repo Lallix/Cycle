@@ -14,6 +14,8 @@
 //              deep: true = think harder (planning questions get that automatically)
 //   statement  { text, file_name }        read any bank's statement text into lines
 //   receipt    { image, media_type, hint? }  read a till slip photo and suggest categories
+//   categorise { lines: [{ key, description, direction, count, total, bank_category? }] }
+//              suggest a category per payee for an import, or a new category when none fits
 
 import Anthropic from 'npm:@anthropic-ai/sdk@1.4.0'
 import { createClient, SupabaseClient } from 'npm:@supabase/supabase-js@2.45.4'
@@ -64,6 +66,7 @@ Deno.serve(async (req) => {
         : json(await collect(await askStream(admin, asUser, user.id, body.messages)))   // apps from before streaming
       case 'statement':  return json(await readStatement(admin, user.id, body.text, body.file_name))
       case 'receipt':    return json(await readReceipt(admin, asUser, user.id, body.image, body.media_type, body.hint))
+      case 'categorise': return json(await suggestCategories(admin, asUser, user.id, body.lines))
       default:           throw new UserError('Unknown action')
     }
   } catch (e) {
@@ -178,7 +181,9 @@ Be a sharp, practical money coach, not just a calculator:
 
 Do the arithmetic carefully and show the key numbers. Keep answers short and practical (a few lines, or a small table when it helps), in plain language. Answer straight away; don't announce what you're about to check. If something can't be answered from the data, say so.
 
-You can't change anything yourself, but you can propose changes with the propose_* tools: a new category, a budget amount, moving transactions to another category, adding an expense, or marking a fixed bill paid. Each proposal is shown to the person as a card with a "Do it" button; nothing changes until they tap it. Propose when they ask for a change or clearly want one; don't propose unasked. After proposing, say in one short line what the card does (they can see the details on the card) and never claim the change is made. For recategorising, find the transactions with search_transactions first and pass their ids. If they want something you can't propose (deleting, renaming, due days, accounts), tell them where to do it: budgets on the Budget tab, a transaction's category in Activity > Transactions, categories in Settings.`
+You can't change anything yourself, but you can propose changes with the propose_* tools: a new category, a budget amount, moving transactions to another category, adding an expense, or marking a fixed bill paid. Each proposal is shown to the person as a card with a "Do it" button; nothing changes until they tap it. Propose when they ask for a change or clearly want one; don't propose unasked. After proposing, say in one short line what the card does (they can see the details on the card) and never claim the change is made. For recategorising, find the transactions with search_transactions first and pass their ids (or use the ids given in the message). When no existing category fits, propose creating a sensible, reusable one (a general name such as "Christmas gifts", not a shop name) and, in the same answer, propose moving the lines into it; the person taps the cards in order.
+
+When a message includes a statement that was just imported: say briefly what stands out (big or unusual spends, categories running above the 3-cycle average, fees, anything that looks doubled), then deal with the uncategorised lines: propose moving them (remember_payee true for regular payees) into the best existing category, or a new category as above. Group lines that belong together into one card. If they want something you can't propose (deleting, renaming, due days, accounts), tell them where to do it: budgets on the Budget tab, a transaction's category in Activity > Transactions, categories in Settings.`
 
 const TOOLS: Anthropic.Tool[] = [
   {
@@ -233,7 +238,7 @@ const TOOLS: Anthropic.Tool[] = [
   // Proposals: shown to the person as a card; nothing changes until they tap "Do it"
   {
     name: 'propose_create_category',
-    description: 'Propose a new category. Budget is optional (per cycle, from the current cycle).',
+    description: 'Propose a new category. Budget is optional (per cycle, from the current cycle). You can propose moving transactions into it in the same answer.',
     input_schema: {
       type: 'object',
       properties: {
@@ -334,7 +339,7 @@ async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: stri
   if (!Array.isArray(history) || history.length === 0) throw new UserError('Ask a question first')
   const messages: Anthropic.Beta.BetaMessageParam[] = history.slice(-20).map((m: { role: string; content: unknown }) => ({
     role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: String(m.content ?? '').slice(0, 8000),
+    content: String(m.content ?? '').slice(0, 12000),   // room for an imported statement's details
   }))
   if (messages[0].role !== 'user') messages.shift()
 
@@ -350,6 +355,7 @@ async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: stri
   // Planning and advice get deeper thinking; quick facts stay fast
   const effort = deep || isPlanningQuestion(messages) ? 'high' : 'low'
 
+  const proposedNames = new Set<string>()   // categories proposed earlier in this answer
   const enc = new TextEncoder()
   const body = new ReadableStream({
     async start(ctl) {
@@ -378,11 +384,15 @@ async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: stri
           const lookup = toolUses.find(t => !t.name.startsWith('propose_'))
           if (lookup) send({ type: 'status', text: TOOL_STATUS[lookup.name] ?? 'Looking that up…' })
           messages.push({ role: 'assistant', content: response.content })
-          const results = await Promise.all(toolUses.map(async (t) => {
+          // New categories go first, so a move into one proposed in the same answer is accepted
+          toolUses.sort((a, b) => Number(b.name === 'propose_create_category') - Number(a.name === 'propose_create_category'))
+          const results = []
+          for (const t of toolUses) results.push(await (async () => {
             try {
               if (t.name.startsWith('propose_')) {
                 // Checked against the person's data, then shown as a card; nothing is saved here
-                const action = await buildProposal(db, t.name, t.input as Record<string, unknown>, cycles)
+                const action = await buildProposal(db, t.name, t.input as Record<string, unknown>, cycles, proposedNames)
+                if (action.kind === 'create_category') proposedNames.add(String(action.name).toLowerCase())
                 send({ type: 'action', action: { id: t.id, ...action } })
                 return { type: 'tool_result' as const, tool_use_id: t.id, content: 'Shown to the person as a card with a "Do it" button. Nothing has changed yet.' }
               }
@@ -390,7 +400,7 @@ async function askStream(admin: SupabaseClient, db: SupabaseClient, userId: stri
             } catch (e) {
               return { type: 'tool_result' as const, tool_use_id: t.id, is_error: true, content: e instanceof Error ? e.message : String(e) }
             }
-          }))
+          })())
           messages.push({ role: 'user', content: results })
           if (round === MAX_TOOL_ROUNDS - 1) send({ type: 'text', delta: 'That took too many steps. Try a narrower question.' })
         }
@@ -666,7 +676,7 @@ async function findCategory(db: SupabaseClient, name: unknown) {
   return hit
 }
 
-async function buildProposal(db: SupabaseClient, tool: string, input: Record<string, unknown>, cycles: Cycles) {
+async function buildProposal(db: SupabaseClient, tool: string, input: Record<string, unknown>, cycles: Cycles, proposedNames = new Set<string>()) {
   const current = String(cycles.current_cycle_key ?? '')
   const amountOf = (v: unknown) => {
     const n = Math.round(Number(v) * 100) / 100
@@ -701,7 +711,12 @@ async function buildProposal(db: SupabaseClient, tool: string, input: Record<str
     }
 
     case 'propose_recategorise': {
-      const cat = await findCategory(db, input.category)
+      // A category proposed earlier in this answer doesn't exist yet: the app
+      // looks it up by name when the card is tapped (after the new-category card)
+      const wanted = String(input.category ?? '').trim()
+      const cat = proposedNames.has(wanted.toLowerCase())
+        ? { id: null, name: wanted }
+        : await findCategory(db, input.category)
       const ids = (Array.isArray(input.transaction_ids) ? input.transaction_ids : []).map(String).slice(0, 100)
       if (!ids.length) throw new Error('Find the transactions with search_transactions and pass their ids')
       const { data, error } = await db.from('cycle_transactions')
@@ -899,4 +914,94 @@ async function readReceipt(admin: SupabaseClient, db: SupabaseClient, userId: st
   try { receipt = JSON.parse(out) } catch { throw new UserError("Claude's reading of this receipt was incomplete. Try again.") }
   if (receipt.not_a_receipt) throw new UserError("That doesn't look like a receipt Claude can read. Try a clearer, flatter photo.")
   return { receipt, cost_zar: costUsd * ZAR_PER_USD }
+}
+
+// ── Categorise: suggestions for the lines an import couldn't place ─────────
+const CATEGORISE_SYSTEM = `You file South African bank statement lines into a person's budget categories.
+Each item is one payee from a statement being imported (with how many lines and the total). For each, pick the best existing category.
+Rules:
+- Prefer an existing category whenever one reasonably fits. Use the exact name as given.
+- Only when nothing fits, suggest a new category: a general, reusable name (for example "Christmas gifts", "Medical", "Car maintenance"), never a shop or person's name, and as few new categories as possible (several payees can share one). Give it a type and one emoji.
+  Types: predicted (regular everyday spending), unplanned (irregular spending), fixed (a regular bill or debit order), once_off (a big one-time item), income (money received), transfer (between the person's own accounts), debt (loans received or repaid).
+- Money moving between the person's own accounts (transfers to a credit card, savings, another of their banks) goes in the transfer category if they have one.
+- Money in: income categories (salary, refunds) or transfer. Money out: never an income category.
+- If you can't tell what a payee is (a bare reference, a person's name with no clue), set category to "" so the person decides.
+- sure: false when it's a reasonable guess rather than clear.`
+
+const CATEGORISE_SCHEMA = {
+  type: 'object',
+  properties: {
+    new_categories: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          type: { type: 'string', enum: ['predicted', 'unplanned', 'fixed', 'once_off', 'income', 'transfer', 'debt'] },
+          icon: { type: 'string' },
+        },
+        required: ['name', 'type', 'icon'], additionalProperties: false,
+      },
+    },
+    lines: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { key: { type: 'string' }, category: { type: 'string' }, sure: { type: 'boolean' } },
+        required: ['key', 'category', 'sure'], additionalProperties: false,
+      },
+    },
+  },
+  required: ['new_categories', 'lines'],
+  additionalProperties: false,
+}
+
+async function suggestCategories(admin: SupabaseClient, db: SupabaseClient, userId: string, input: unknown) {
+  const items = (Array.isArray(input) ? input : []).slice(0, 200).map((l: Record<string, unknown>) => ({
+    key: String(l.key ?? '').slice(0, 80),
+    description: String(l.description ?? '').slice(0, 160),
+    direction: l.direction === 'in' ? 'in' : 'out',
+    count: Number(l.count ?? 1), total: Math.round(Number(l.total ?? 0) * 100) / 100,
+    ...(l.bank_category ? { bank_category: String(l.bank_category).slice(0, 60) } : {}),
+  })).filter(l => l.key)
+  if (!items.length) throw new UserError('There are no lines to suggest categories for.')
+  const { client, model } = await prepare(admin, userId)
+
+  const { data: cats, error } = await db.from('cycle_categories').select('name, type').eq('is_active', true).order('name')
+  if (error) throw error
+  const existing = new Map((cats ?? []).map(c => [String(c.name).toLowerCase(), c.name as string]))
+
+  const message = await client.beta.messages.create({
+    model, max_tokens: 16000,
+    system: CATEGORISE_SYSTEM,
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: CATEGORISE_SCHEMA } },
+    messages: [{ role: 'user', content: `Their categories:\n${(cats ?? []).map(c => `- ${c.name} (${c.type})`).join('\n')}\n\nPayees to file:\n${JSON.stringify(items)}` }],
+    ...fallbackParams(model),
+  } as unknown as Parameters<typeof client.beta.messages.create>[0]) as Anthropic.Beta.BetaMessage
+  const costUsd = await logUsage(admin, userId, 'statement', model, message.usage)   // part of importing a statement
+
+  if (message.stop_reason === 'refusal') throw new UserError("Claude couldn't suggest categories for these lines.")
+  const out = message.content.filter(b => b.type === 'text').map(b => (b as Anthropic.Beta.BetaTextBlock).text).join('')
+  let result: { new_categories: { name: string; type: string; icon: string }[]; lines: { key: string; category: string; sure: boolean }[] }
+  try { result = JSON.parse(out) } catch { throw new UserError("Claude's suggestions were incomplete. Try again.") }
+
+  // Keep only what can be used: an existing category, or a new one that isn't really an existing one
+  const fresh = new Map<string, { name: string; type: string; icon: string }>()
+  for (const c of result.new_categories ?? []) {
+    const name = String(c.name ?? '').trim().slice(0, 40)
+    if (name && !existing.has(name.toLowerCase())) fresh.set(name.toLowerCase(), { name, type: c.type, icon: String(c.icon ?? '').slice(0, 4) })
+  }
+  const keys = new Set(items.map(i => i.key))
+  const lines = (result.lines ?? []).filter(l => keys.has(l.key)).map(l => {
+    const k = String(l.category ?? '').trim().toLowerCase()
+    if (existing.has(k)) return { key: l.key, category: existing.get(k)!, is_new: false, sure: l.sure }
+    if (fresh.has(k)) return { key: l.key, category: fresh.get(k)!.name, is_new: true, sure: l.sure }
+    return null
+  }).filter(Boolean) as { key: string; category: string; is_new: boolean; sure: boolean }[]
+  const used = new Set(lines.filter(l => l.is_new).map(l => l.category.toLowerCase()))
+  return {
+    new_categories: [...fresh.values()].filter(c => used.has(c.name.toLowerCase())),
+    lines,
+    cost_zar: costUsd * ZAR_PER_USD,
+  }
 }

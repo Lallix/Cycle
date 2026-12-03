@@ -18,7 +18,7 @@ import { readPdfItems, PdfPasswordError } from '../lib/import/pdfText'
 import { matchManual, shiftDate, MATCH_DAYS } from '../lib/import/matchManual'
 import { pagesToText, linesFromClaude } from '../lib/import/claudeStatement'
 import CategoryPicker, { categoryGroups } from '../components/ui/CategoryPicker'
-import { callClaude, claudeChanged, useClaude } from '../lib/claude'
+import { callClaude, claudeChanged, useClaude, suggestCategories, askAssistant } from '../lib/claude'
 
 // Import a bank statement: Capitec CSV or PDF (main account or credit card),
 // a Nedbank PDF (current or savings account),
@@ -74,6 +74,7 @@ export default function ImportPage() {
   const [result, setResult] = useState(null)
   const [reading, setReading] = useState(false)   // Claude is reading a statement
   const [readCost, setReadCost] = useState(null)  // what that reading cost, in Rand
+  const [suggest, setSuggest] = useState(null)    // Claude's category suggestions: { loading } or { lines, newCats, ticked, cost }
   const claude = useClaude()
 
   // ── Step 1: read the file ─────────────────────────────────────
@@ -343,6 +344,87 @@ export default function ImportPage() {
   // "+ New category" in a line's picker: create it, then pick it for that line
   const createCategory = async c => (await addCategory(c)).id
 
+  // ── Claude suggests categories for the lines no rule could place ──
+  // One item per payee (lines from the same payee share a suggestion).
+  const groupKey = r => r.key || r.hash
+  async function askSuggestions() {
+    const open = rows.filter(r => !r.duplicate && !r.categoryId)
+    const groups = new Map()
+    open.forEach(r => {
+      const g = groups.get(groupKey(r)) || { key: groupKey(r), description: r.description, direction: r.direction, count: 0, total: 0, bank_category: r.bankCategory || undefined }
+      g.count += 1
+      g.total += r.amount
+      groups.set(groupKey(r), g)
+    })
+    setSuggest({ loading: true })
+    try {
+      const res = await suggestCategories([...groups.values()])
+      claudeChanged()
+      const newCats = res.new_categories || []
+      setSuggest({ lines: res.lines || [], newCats, ticked: new Set(newCats.map(c => c.name)), cost: res.cost_zar })
+    } catch (err) {
+      setSuggest(null)
+      toast(err.message, 'error', 6000)
+    }
+  }
+
+  async function applySuggestions() {
+    const { lines, newCats, ticked } = suggest
+    setSuggest(s => ({ ...s, applying: true }))
+    try {
+      const idByName = new Map([...categories, ...archivedCategories].map(c => [c.name.toLowerCase(), c.id]))
+      for (const c of newCats.filter(c => ticked.has(c.name))) {
+        if (idByName.has(c.name.toLowerCase())) continue
+        const made = await addCategory({ name: c.name, type: c.type, icon: c.icon || null })
+        idByName.set(c.name.toLowerCase(), made.id)
+      }
+      const pick = new Map()   // payee group → { id, sure }
+      lines.forEach(l => {
+        if (l.is_new && !ticked.has(l.category)) return
+        const id = idByName.get(l.category.toLowerCase())
+        if (id) pick.set(l.key, { id, sure: l.sure })
+      })
+      setRows(prev => prev.map(r => {
+        const p = !r.duplicate && !r.categoryId && pick.get(groupKey(r))
+        return p ? { ...r, categoryId: p.id, via: p.sure ? 'claude' : 'claude-guess' } : r
+      }))
+      // Remembered like a category you pick yourself, so the payee is placed next time
+      setLearned(prev => {
+        const next = { ...prev }
+        pick.forEach((p, key) => { if (rows.some(r => r.key === key)) next[key] = p.id })
+        return next
+      })
+      const made = newCats.filter(c => ticked.has(c.name)).length
+      toast(`${pick.size} payee${pick.size === 1 ? '' : 's'} filed${made ? `, ${made} new categor${made === 1 ? 'y' : 'ies'} made` : ''}. Check them below before importing.`, 'success', 5000)
+      setSuggest(null)
+    } catch (err) {
+      setSuggest(s => ({ ...s, applying: false }))
+      toast(err.message, 'error', 6000)
+    }
+  }
+
+  // What Claude is told about the statement once it's imported
+  function statementContext(fresh, newIds) {
+    const R = n => `R${n.toFixed(2)}`
+    const name = id => [...categories, ...archivedCategories].find(c => c.id === id)?.name || 'Uncategorised'
+    const byCat = new Map()
+    fresh.filter(r => r.direction === 'out').forEach(r => byCat.set(name(r.categoryId), (byCat.get(name(r.categoryId)) || 0) + r.amount))
+    const inTotal = fresh.filter(r => r.direction === 'in').reduce((s, r) => s + r.amount, 0)
+    const outTotal = fresh.filter(r => r.direction === 'out').reduce((s, r) => s + r.amount, 0)
+    const biggest = fresh.filter(r => r.direction === 'out').sort((a, b) => b.amount - a.amount).slice(0, 12)
+    const open = fresh.filter(r => !r.categoryId && newIds.has(r.hash)).slice(0, 40)
+    const bank = account.bank && account.bank !== account.name ? ` (${account.bank})` : ''
+    return [
+      `[Statement just imported, now in Cycle: ${account.name}${bank}, ${fileName}, ${stats.from} to ${stats.to}. ${fresh.length} new lines; money in ${R(inTotal)}, money out ${R(outTotal)}.`,
+      `Money out by category on this statement: ${[...byCat].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([c, v]) => `${c} ${R(v)}`).join('; ')}.`,
+      `Biggest money out: ${biggest.map(r => `${r.date} ${r.description.slice(0, 50)} ${R(r.amount)} (${name(r.categoryId)})`).join('; ')}.`,
+      open.length
+        ? `Still uncategorised (id | date | description | amount):\n${open.map(r => `${newIds.get(r.hash)} | ${r.date} | ${r.description.slice(0, 60)} | ${r.direction === 'in' ? '+' : '-'}${R(r.amount)}`).join('\n')}`
+        : 'Every line has a category.',
+      ']',
+    ].join('\n')
+  }
+
   // ── Step 4: write it all ─────────────────────────────────────
   async function runImport() {
     const fresh = rows.filter(r => !r.duplicate)
@@ -438,7 +520,8 @@ export default function ImportPage() {
       await supabase.from('cycle_import_batches')
         .update({ inserted_count: inserted }).eq('id', batch.id)
 
-      setResult({ inserted, duplicates: stats.duplicates, rules: newRules.length, pending: parsed.pending.length, replaced: replacedIds.length, cashSplits: cashSplits || 0 })
+      setResult({ inserted, duplicates: stats.duplicates, rules: newRules.length, pending: parsed.pending.length, replaced: replacedIds.length, cashSplits: cashSplits || 0,
+        uncategorised: fresh.filter(r => !r.categoryId).length, context: statementContext(fresh, newIds) })
       setStep('done')
       refresh()
     } catch (err) {
@@ -450,7 +533,7 @@ export default function ImportPage() {
 
   function reset() {
     setStep('pick'); setParsed(null); setRows([]); setAccount(null); setResult(null)
-    setPdfBuffer(null); setPassword(''); setPasswordError('')
+    setPdfBuffer(null); setPassword(''); setPasswordError(''); setSuggest(null)
   }
 
   // ── Render ───────────────────────────────────────────────────
@@ -600,7 +683,16 @@ export default function ImportPage() {
               {parsed?.pending.length > 0 && (
                 <p style={label}>{parsed.pending.length} pending line{parsed.pending.length > 1 ? 's' : ''} skipped — they will come in with the next statement.</p>
               )}
+              {claude.hasKey && stats.uncategorised > 0 && !suggest && (
+                <button onClick={askSuggestions} className="w-full flex items-center justify-center gap-2 tappable"
+                  style={{ padding: '10px 12px', borderRadius: 12, border: '1px solid rgb(var(--c-accent) / 0.5)', background: 'rgb(var(--c-accent) / 0.1)',
+                    color: 'rgb(var(--c-accent))', fontFamily: 'Inter, sans-serif', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+                  <Sparkles size={15} /> Let Claude suggest categories ({stats.uncategorised} line{stats.uncategorised === 1 ? '' : 's'})
+                </button>
+              )}
             </div>
+
+            {suggest && <SuggestPanel suggest={suggest} setSuggest={setSuggest} onApply={applySuggestions} rows={rows} groupKey={groupKey} />}
 
             <div className="flex gap-2 overflow-x-auto no-scrollbar">
               {[['new', `New (${stats.fresh})`], ['uncategorised', `No category (${stats.uncategorised})`],
@@ -644,6 +736,19 @@ export default function ImportPage() {
               {result.cashSplits > 0 && `Cash drawn at the till on ${result.cashSplits} purchase${result.cashSplits > 1 ? 's' : ''} split out — see Needs a look on Home. `}
               {result.pending > 0 && `${result.pending} pending skipped.`}
             </p>
+            {claude.hasKey && (
+              <button
+                onClick={() => askAssistant(
+                  result.uncategorised > 0
+                    ? `What stands out on my ${account?.name} statement, and can you sort out the ${result.uncategorised} line${result.uncategorised === 1 ? '' : 's'} without a category?`
+                    : `What stands out on my ${account?.name} statement?`,
+                  result.context)}
+                className="w-full flex items-center justify-center gap-2 tappable"
+                style={{ padding: '11px 12px', borderRadius: 12, border: '1px solid rgb(var(--c-accent) / 0.5)', background: 'rgb(var(--c-accent) / 0.1)',
+                  color: 'rgb(var(--c-accent))', fontFamily: 'Inter, sans-serif', fontSize: 14, fontWeight: 600, cursor: 'pointer' }}>
+                <Sparkles size={16} /> Ask Claude about this statement
+              </button>
+            )}
             <div className="flex gap-2 w-full pt-2">
               <Button variant="secondary" fullWidth onClick={reset}>Import another</Button>
               <Button fullWidth onClick={() => navigate('/activity?tab=transactions')}>View transactions</Button>
@@ -662,6 +767,68 @@ export default function ImportPage() {
     </div>
   )
 }
+
+// Claude's category suggestions before they're used: which payees go where,
+// and the new categories it wants to make (untick one to skip it).
+function SuggestPanel({ suggest, setSuggest, onApply, rows, groupKey }) {
+  const small = { fontFamily: 'Inter, sans-serif', fontSize: 12, color: 'rgb(var(--c-text-3))' }
+  if (suggest.loading) {
+    return (
+      <div style={{ ...card, padding: 16, borderColor: 'rgb(var(--c-accent) / 0.4)' }} className="flex items-center gap-3" role="status">
+        <Sparkles size={18} color="rgb(var(--c-accent))" style={{ animation: 'pulse 1.5s ease-in-out infinite', flexShrink: 0 }} />
+        <p style={{ fontFamily: 'var(--font-display)', fontWeight: 500, color: 'rgb(var(--c-text))' }}>Claude is sorting your lines…</p>
+      </div>
+    )
+  }
+  const { lines, newCats, ticked, cost, applying } = suggest
+  const linesFor = key => rows.filter(r => !r.duplicate && !r.categoryId && groupKey(r) === key).length
+  const byCat = new Map()
+  lines.forEach(l => byCat.set(l.category, (byCat.get(l.category) || 0) + linesFor(l.key)))
+  const existing = [...byCat].filter(([c]) => !newCats.some(n => n.name === c))
+  const placed = lines.reduce((s, l) => s + ((!l.is_new || ticked.has(l.category)) ? linesFor(l.key) : 0), 0)
+  const toggle = name => setSuggest(s => {
+    const t = new Set(s.ticked)
+    if (t.has(name)) t.delete(name); else t.add(name)
+    return { ...s, ticked: t }
+  })
+  const plural = n => (n === 1 ? '' : 's')
+  return (
+    <div style={{ ...card, padding: 16, borderColor: 'rgb(var(--c-accent) / 0.4)' }} className="space-y-3">
+      <p className="flex items-center gap-2" style={{ fontFamily: 'var(--font-display)', fontWeight: 600, color: 'rgb(var(--c-text))' }}>
+        <Sparkles size={16} color="rgb(var(--c-accent))" /> Claude's suggestions
+      </p>
+      {lines.length === 0 && <p style={small}>Claude couldn't place any of these lines. Pick their categories below.</p>}
+      {existing.length > 0 && (
+        <div>
+          <p style={{ ...small, fontWeight: 600, marginBottom: 4 }}>Into your categories</p>
+          {existing.map(([c, n]) => <p key={c} style={{ ...small, color: 'rgb(var(--c-text-2))' }}>{c} · {n} line{plural(n)}</p>)}
+        </div>
+      )}
+      {newCats.length > 0 && (
+        <div>
+          <p style={{ ...small, fontWeight: 600, marginBottom: 4 }}>New categories to make (untick to skip)</p>
+          {newCats.map(c => (
+            <label key={c.name} className="flex items-center gap-2" style={{ ...small, color: 'rgb(var(--c-text))', fontSize: 13, padding: '3px 0' }}>
+              <input type="checkbox" checked={ticked.has(c.name)} onChange={() => toggle(c.name)} />
+              <span>{c.icon} {c.name}</span>
+              <span style={small}>· {TYPE_NAME[c.type] || c.type} · {byCat.get(c.name) || 0} line{plural(byCat.get(c.name) || 0)}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      <p style={small}>
+        Lines marked ✨ guess are Claude's best guess, so check those. Payees are remembered for next time, like a category you pick yourself.
+        {cost != null ? ` About ${formatMoney(cost)}.` : ''}
+      </p>
+      <div className="flex gap-2">
+        <Button variant="secondary" onClick={() => setSuggest(null)}>Dismiss</Button>
+        <Button fullWidth loading={applying} disabled={placed === 0} onClick={onApply}>Use for {placed} line{plural(placed)}</Button>
+      </div>
+    </div>
+  )
+}
+
+const TYPE_NAME = { predicted: 'Predicted', unplanned: 'Unplanned', fixed: 'Fixed', once_off: 'Once-off', income: 'Income', transfer: 'Transfer', debt: 'Debt' }
 
 function Stat({ label: text, value, warn }) {
   return (
@@ -704,6 +871,8 @@ function ReviewRow({ row, groups, onChange, onCreate }) {
             />
           </div>
           {row.via === 'rule' && <span style={{ fontSize: 10, color: 'rgb(var(--c-accent))', flexShrink: 0 }}>rule</span>}
+          {row.via === 'claude' && <span title="Suggested by Claude" style={{ fontSize: 10, color: 'rgb(var(--c-accent))', flexShrink: 0 }}>✨ Claude</span>}
+          {row.via === 'claude-guess' && <span title="Claude's best guess: check it" style={{ fontSize: 10, color: 'rgb(var(--c-warning))', flexShrink: 0 }}>✨ guess</span>}
           {row.replaces && <span title="Replaces an expense you added by hand" style={{ fontSize: 10, color: 'rgb(var(--c-accent))', flexShrink: 0 }}>hand-added ✓</span>}
         </div>
       )}

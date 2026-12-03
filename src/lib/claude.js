@@ -104,6 +104,21 @@ export async function readReceipt(file, hint = '') {
   return callClaude('receipt', { image, media_type: 'image/jpeg', hint })
 }
 
+// Category suggestions for the payees an import couldn't place.
+// lines: [{ key, description, direction, count, total, bank_category }]
+// Resolves with { new_categories: [{ name, type, icon }], lines: [{ key, category, is_new, sure }], cost_zar }
+export function suggestCategories(lines) {
+  return callClaude('categorise', { lines })
+}
+
+// Open the assistant and ask something straight away (e.g. after an import).
+// shown = the question as it appears in the chat; context = extra detail sent
+// to Claude with it (not shown).
+export const ASK_EVENT = 'cycle-ask-claude'
+export function askAssistant(shown, context = '') {
+  window.dispatchEvent(new CustomEvent(ASK_EVENT, { detail: { shown, context } }))
+}
+
 // Tell every open screen that the key or settings changed
 export function claudeChanged() {
   window.dispatchEvent(new Event(CHANGED))

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import { Sparkles, Send, RotateCcw, Brain } from 'lucide-react'
 import BottomSheet from '../ui/BottomSheet'
 import { formatMoney } from '../../lib/format'
-import { askClaude, claudeChanged, useClaude } from '../../lib/claude'
+import { askClaude, claudeChanged, useClaude, ASK_EVENT } from '../../lib/claude'
 import { describeAction, runAction, actionsSummary } from '../../lib/assistantActions'
 import { useBudget } from '../../context/BudgetContext'
 import { useAuth } from '../../context/AuthContext'
@@ -35,6 +35,18 @@ export default function AskClaude() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [messages, busy, status, open])
 
+  // Another screen can open the chat with a question, e.g. "Ask Claude about
+  // this statement" after an import (lib/claude.js askAssistant)
+  const sendRef = useRef(null)
+  useEffect(() => {
+    const onAsk = e => {
+      setOpen(true)
+      sendRef.current?.(e.detail.shown, { context: e.detail.context, fresh: true })
+    }
+    window.addEventListener(ASK_EVENT, onAsk)
+    return () => window.removeEventListener(ASK_EVENT, onAsk)
+  }, [])
+
   if (!claude.hasKey) return null
 
   // A card's "Do it" / "Cancel": the app makes the change, not Claude
@@ -55,10 +67,15 @@ export default function AskClaude() {
     for (const a of actions.filter(x => x.state === 'pending')) await doAction(a)   // in order: a new category before its budget
   }
 
-  async function send(question) {
+  // context: detail sent to Claude with the question but not shown in the chat.
+  // fresh: start a new chat for it.
+  async function send(question, { context = '', fresh = false } = {}) {
     const q = question.trim()
     if (!q || busy) return
-    const next = [...messages, { role: 'user', content: q }]
+    const base = fresh ? [] : messages
+    const next = [...base, { role: 'user', content: context ? `${q}
+
+${context}` : q, shown: q }]
     setMessages(next)
     setText('')
     setError('')
@@ -84,8 +101,8 @@ export default function AskClaude() {
         show()   // keep what arrived, and say it stopped
         setError(`${err.message} The answer above may be incomplete.`)
       } else {
-        setMessages(messages)   // let them try the same question again
-        setText(q)
+        setMessages(base)   // let them try the same question again
+        if (!context) setText(q)
         setError(err.message)
       }
     } finally {
@@ -93,6 +110,8 @@ export default function AskClaude() {
       setStatus('')
     }
   }
+
+  sendRef.current = send
 
   return (
     <>
@@ -131,7 +150,7 @@ export default function AskClaude() {
                 <div key={i} className="flex justify-end">
                   <div className="px-4 py-2.5 rounded-2xl text-sm max-w-[85%]"
                     style={{ ...font, background: 'rgb(var(--c-accent))', color: 'rgb(var(--c-bg))', borderBottomRightRadius: 6 }}>
-                    {m.content}
+                    {m.shown ?? m.content}
                   </div>
                 </div>
               ) : (

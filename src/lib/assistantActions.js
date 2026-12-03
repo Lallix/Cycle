@@ -70,6 +70,16 @@ export async function runAction(a, ctx) {
       await setCategoryBudget(a.category_id, a.amount, a.from_cycle_key)
       return
     case 'recategorise': {
+      // Moving into a category Claude proposed in the same answer: it has no
+      // id until its own card is done, so find it by name now
+      let categoryId = a.category_id
+      if (!categoryId) {
+        const { data } = await supabase.from('cycle_categories').select('id')
+          .eq('user_id', user.id).eq('is_active', true).ilike('name', a.category).limit(1)
+        categoryId = data?.[0]?.id
+        if (!categoryId) throw new Error(`Create ${a.category} first (the new-category card), then try this again.`)
+      }
+      a = { ...a, category_id: categoryId }
       const ids = a.lines.map(l => l.id)
       const { error } = await supabase.from('cycle_transactions')
         .update({ category_id: a.category_id }).eq('user_id', user.id).in('id', ids)
